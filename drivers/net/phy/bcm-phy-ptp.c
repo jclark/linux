@@ -829,11 +829,9 @@ static int bcm_ptp_hwtstamp_set(struct mii_timestamper *mii_ts,
 	ctrl  = priv->hwts_rx ? SLICE_RX_EN : 0;
 	ctrl |= priv->tx_type != HWTSTAMP_TX_OFF ? SLICE_TX_EN : 0;
 
-	/* all event messages are timestamped; only one-step Sync is modified */
-	if (priv->tx_type == HWTSTAMP_TX_ONESTEP_SYNC)
-		mode = TX_MODE_SEL(PORT, SYNC, REPLACE_TS);
-	else
-		mode = 0;
+	mode = TX_MODE_SEL(PORT, SYNC, REPLACE_TS) |
+	       TX_MODE_SEL(PORT, DELAY_REQ, REPLACE_TS) |
+	       TX_MODE_SEL(PORT, PDELAY_REQ, REPLACE_TS);
 
 	bcm_phy_write_exp(priv->phydev, TX_EVENT_MODE, mode);
 
