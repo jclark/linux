@@ -718,29 +718,29 @@ static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv, int on)
  * pin drives.  With loopback enabled, EXTTS on channel 0 is accepted
  * while PEROUT is running, and timestamps PEROUT's own pulses.  There is
  * no EXTTS work: the PEROUT work reads the clock about 1 ms after each
- * pulse, and bcm_ptp_framesync_ts() delivers the pulse's capture first.
+ * pulse, and bcm_ptp_framesync_ts() delivers the pulse's capture.
  */
 static int bcm_ptp_extts_loopback_locked(struct bcm_ptp_private *priv,
 					 int on)
 {
 	struct phy_device *phydev = priv->phydev;
 
-	if (on && (!priv->perout_loopback || !priv->pin_active))
-		return -EBUSY;
-
-	if (!!on == priv->extts_loopback)
-		return 0;
-
 	if (on) {
+		if (!priv->perout_loopback || !priv->pin_active)
+			return -EBUSY;
+
+		/* always write: bcm_ptp_stop() clears the capture bits
+		 * without priv->mutex
+		 */
 		bcm_ptp_framesync_disable(phydev, priv->nse_ctrl);
 		priv->nse_ctrl |= NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN;
 		bcm_ptp_framesync_restore(phydev, priv->nse_ctrl);
-	} else {
+		priv->extts_loopback = true;
+	} else if (priv->extts_loopback) {
 		priv->nse_ctrl &= ~(NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN);
 		bcm_phy_write_exp(phydev, NSE_CTRL, priv->nse_ctrl);
+		priv->extts_loopback = false;
 	}
-
-	priv->extts_loopback = on;
 
 	return 0;
 }
