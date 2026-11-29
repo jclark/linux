@@ -214,15 +214,26 @@ static void bcm_ptp_framesync(struct phy_device *phydev, u16 ctrl)
 	bcm_phy_write_exp(phydev, NSE_CTRL, ctrl | NSE_CPU_FRAMESYNC);
 }
 
-static int bcm_ptp_framesync_ts(struct phy_device *phydev,
+static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 				struct ptp_system_timestamp *sts,
 				struct timespec64 *ts,
 				u16 orig_ctrl)
 {
+	struct phy_device *phydev = priv->phydev;
+	struct ptp_clock_event event = { .type = PTP_CLOCK_EXTTS };
+	struct timespec64 extts;
 	u16 ctrl, reg;
 	int i;
 
 	ctrl = bcm_ptp_framesync_disable(phydev, orig_ctrl);
+
+	/* the CPU framesync would replace an unread external timestamp */
+	if ((orig_ctrl & NSE_SYNC1_FRAMESYNC) &&
+	    (bcm_phy_read_exp(phydev, INTR_STATUS) & INTC_FSYNC)) {
+		bcm_ptp_get_framesync_ts(phydev, &extts);
+		event.timestamp = timespec64_to_ns(&extts);
+		ptp_clock_event(priv->ptp_clock, &event);
+	}
 
 	ptp_read_system_prets(sts);
 
@@ -253,7 +264,7 @@ static int bcm_ptp_gettimex(struct ptp_clock_info *info,
 	int err;
 
 	mutex_lock(&priv->mutex);
-	err = bcm_ptp_framesync_ts(priv->phydev, sts, ts, priv->nse_ctrl);
+	err = bcm_ptp_framesync_ts(priv, sts, ts, priv->nse_ctrl);
 	mutex_unlock(&priv->mutex);
 
 	return err;
@@ -312,7 +323,7 @@ static int bcm_ptp_adjtime_locked(struct bcm_ptp_private *priv,
 	int err;
 	s64 ns;
 
-	err = bcm_ptp_framesync_ts(priv->phydev, NULL, &ts, priv->nse_ctrl);
+	err = bcm_ptp_framesync_ts(priv, NULL, &ts, priv->nse_ctrl);
 	if (!err) {
 		ns = timespec64_to_ns(&ts) + delta_ns;
 		ts = ns_to_timespec64(ns);
@@ -550,7 +561,7 @@ static void bcm_ptp_perout_work(struct work_struct *pin_work)
 		return;
 	}
 
-	bcm_ptp_framesync_ts(phydev, NULL, &ts, priv->nse_ctrl);
+	bcm_ptp_framesync_ts(priv, NULL, &ts, priv->nse_ctrl);
 
 	/* this is 1PPS only */
 	next = NSEC_PER_SEC - ts.tv_nsec;
