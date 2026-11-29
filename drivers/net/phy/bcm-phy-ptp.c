@@ -92,6 +92,7 @@
 #define  NSE_INIT			BIT(12)
 #define  NSE_CPU_FRAMESYNC		BIT(5)
 #define  NSE_SYNC1_FRAMESYNC		BIT(3)
+#define  NSE_SYNC0_FRAMESYNC		BIT(2)
 #define  NSE_FRAMESYNC_MASK		GENMASK(5, 2)
 #define  NSE_PEROUT_EN			BIT(1)
 #define  NSE_ONESHOT_EN			BIT(0)
@@ -126,18 +127,25 @@
 #define TIME_SYNC		0x0ff5
 #define  TIME_SYNC_EN			BIT(0)
 
+/* EXTTS channel N is on pin N. */
+#define BCM_PIN_SYNC_OUT	0	/* SYNC_IN1 framesync, or SYNC_OUT */
+#define BCM_PIN_SYNC_IN		1	/* SYNC_IN0 framesync */
+#define BCM_N_PINS		2
+
 struct bcm_ptp_private {
 	struct phy_device *phydev;
 	struct mii_timestamper mii_ts;
 	struct ptp_clock *ptp_clock;
 	struct ptp_clock_info ptp_info;
-	struct ptp_pin_desc pin;
+	struct ptp_pin_desc pins[BCM_N_PINS];
 	struct mutex mutex;
 	struct sk_buff_head tx_queue;
 	int tx_type;
 	bool hwts_rx;
 	u16 nse_ctrl;
-	enum ptp_pin_function active_func;
+	bool perout_active;
+	u16 extts_src;		/* NSE_CTRL framesync bit of EXTTS, or 0 */
+	unsigned int extts_chan;
 	struct delayed_work extts_work;
 	struct delayed_work perout_work;
 };
@@ -215,15 +223,44 @@ static void bcm_ptp_framesync(struct phy_device *phydev, u16 ctrl)
 	bcm_phy_write_exp(phydev, NSE_CTRL, ctrl | NSE_CPU_FRAMESYNC);
 }
 
-static int bcm_ptp_framesync_ts(struct phy_device *phydev,
+/* External timestamps and clock reads share the heartbeat capture, and
+ * nothing records which framesync source captured it.  Read a pending
+ * heartbeat before a CPU framesync replaces it, and deliver it if EXTTS
+ * is enabled.  The caller must have deselected the framesync sources.
+ */
+static void bcm_ptp_extts_collect(struct bcm_ptp_private *priv)
+{
+	struct ptp_clock_event event;
+	struct timespec64 ts;
+	u16 reg;
+
+	reg = bcm_phy_read_exp(priv->phydev, INTR_STATUS);
+	if ((reg & INTC_FSYNC) == 0)
+		return;
+
+	bcm_ptp_get_framesync_ts(priv->phydev, &ts);
+
+	if (!priv->extts_src)
+		return;
+
+	event.index = priv->extts_chan;
+	event.type = PTP_CLOCK_EXTTS;
+	event.timestamp = timespec64_to_ns(&ts);
+	ptp_clock_event(priv->ptp_clock, &event);
+}
+
+static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 				struct ptp_system_timestamp *sts,
 				struct timespec64 *ts,
 				u16 orig_ctrl)
 {
+	struct phy_device *phydev = priv->phydev;
 	u16 ctrl, reg;
 	int i;
 
 	ctrl = bcm_ptp_framesync_disable(phydev, orig_ctrl);
+
+	bcm_ptp_extts_collect(priv);
 
 	ptp_read_system_prets(sts);
 
@@ -254,7 +291,7 @@ static int bcm_ptp_gettimex(struct ptp_clock_info *info,
 	int err;
 
 	mutex_lock(&priv->mutex);
-	err = bcm_ptp_framesync_ts(priv->phydev, sts, ts, priv->nse_ctrl);
+	err = bcm_ptp_framesync_ts(priv, sts, ts, priv->nse_ctrl);
 	mutex_unlock(&priv->mutex);
 
 	return err;
@@ -313,7 +350,7 @@ static int bcm_ptp_adjtime_locked(struct bcm_ptp_private *priv,
 	int err;
 	s64 ns;
 
-	err = bcm_ptp_framesync_ts(priv->phydev, NULL, &ts, priv->nse_ctrl);
+	err = bcm_ptp_framesync_ts(priv, NULL, &ts, priv->nse_ctrl);
 	if (!err) {
 		ns = timespec64_to_ns(&ts) + delta_ns;
 		ts = ns_to_timespec64(ns);
@@ -518,21 +555,20 @@ static long bcm_ptp_do_aux_work(struct ptp_clock_info *info)
 	return reschedule ? 1 : -1;
 }
 
-static int bcm_ptp_cancel_func(struct bcm_ptp_private *priv)
+static void bcm_ptp_cancel_all(struct bcm_ptp_private *priv)
 {
-	if (priv->active_func == PTP_PF_NONE)
-		return 0;
+	if (!priv->perout_active && !priv->extts_src)
+		return;
 
-	priv->active_func = PTP_PF_NONE;
+	priv->perout_active = false;
+	priv->extts_src = 0;
 
 	priv->nse_ctrl &= ~(NSE_SYNC_OUT_MASK | NSE_SYNC1_FRAMESYNC |
-			    NSE_CAPTURE_EN);
+			    NSE_SYNC0_FRAMESYNC | NSE_CAPTURE_EN);
 	bcm_phy_write_exp(priv->phydev, NSE_CTRL, priv->nse_ctrl);
 
 	cancel_delayed_work(&priv->extts_work);
 	cancel_delayed_work(&priv->perout_work);
-
-	return 0;
 }
 
 static void bcm_ptp_perout_work(struct work_struct *pin_work)
@@ -548,12 +584,12 @@ static void bcm_ptp_perout_work(struct work_struct *pin_work)
 	mutex_lock(&priv->mutex);
 
 	/* no longer running */
-	if (priv->active_func != PTP_PF_PEROUT) {
+	if (!priv->perout_active) {
 		mutex_unlock(&priv->mutex);
 		return;
 	}
 
-	bcm_ptp_framesync_ts(phydev, NULL, &ts, priv->nse_ctrl);
+	bcm_ptp_framesync_ts(priv, NULL, &ts, priv->nse_ctrl);
 
 	/* this is 1PPS only */
 	next = NSEC_PER_SEC - ts.tv_nsec;
@@ -591,8 +627,18 @@ static int bcm_ptp_perout_locked(struct bcm_ptp_private *priv,
 	u64 period, pulse;
 	u16 val;
 
-	if (!on)
-		return bcm_ptp_cancel_func(priv);
+	if (!on) {
+		if (!priv->perout_active)
+			return 0;
+		priv->perout_active = false;
+		priv->nse_ctrl &= ~NSE_SYNC_OUT_MASK;
+		bcm_phy_write_exp(phydev, NSE_CTRL, priv->nse_ctrl);
+		cancel_delayed_work(&priv->perout_work);
+		return 0;
+	}
+
+	if (priv->extts_src == NSE_SYNC1_FRAMESYNC)
+		return -EBUSY;
 
 	/* 1PPS */
 	if (req->period.sec != 1 || req->period.nsec != 0)
@@ -619,7 +665,7 @@ static int bcm_ptp_perout_locked(struct bcm_ptp_private *priv,
 	val = ((pulse >> 2) & 0x7f) | (pulse << 7);
 	bcm_phy_write_exp(phydev, SYNC_OUT_2, val);
 
-	priv->active_func = PTP_PF_PEROUT;
+	priv->perout_active = true;
 	cancel_delayed_work(&priv->perout_work);
 	schedule_delayed_work(&priv->perout_work, 0);
 
@@ -630,49 +676,67 @@ static void bcm_ptp_extts_work(struct work_struct *pin_work)
 {
 	struct bcm_ptp_private *priv =
 		container_of(pin_work, struct bcm_ptp_private, extts_work.work);
-	struct phy_device *phydev = priv->phydev;
-	struct ptp_clock_event event;
-	struct timespec64 ts;
-	u16 reg;
 
 	mutex_lock(&priv->mutex);
 
 	/* no longer running */
-	if (priv->active_func != PTP_PF_EXTTS) {
+	if (!priv->extts_src) {
 		mutex_unlock(&priv->mutex);
 		return;
 	}
 
-	reg = bcm_phy_read_exp(phydev, INTR_STATUS);
-	if ((reg & INTC_FSYNC) == 0)
-		goto out;
+	bcm_ptp_extts_collect(priv);
 
-	bcm_ptp_get_framesync_ts(phydev, &ts);
-
-	event.index = 0;
-	event.type = PTP_CLOCK_EXTTS;
-	event.timestamp = timespec64_to_ns(&ts);
-	ptp_clock_event(priv->ptp_clock, &event);
-
-out:
 	schedule_delayed_work(&priv->extts_work, HZ / 4);
 	mutex_unlock(&priv->mutex);
 }
 
-static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv, int on)
+static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv,
+				struct ptp_extts_request *req, int on)
 {
 	struct phy_device *phydev = priv->phydev;
+	unsigned int chan = req->index;
+	u16 src;
+	u32 edge;
 
-	if (!on)
-		return bcm_ptp_cancel_func(priv);
+	/* SYNC_IN0 timestamps the falling edge, SYNC_IN1 the rising edge */
+	if (chan == BCM_PIN_SYNC_IN) {
+		src = NSE_SYNC0_FRAMESYNC;
+		edge = PTP_FALLING_EDGE;
+	} else {
+		src = NSE_SYNC1_FRAMESYNC;
+		edge = PTP_RISING_EDGE;
+	}
+
+	if (!on) {
+		if (priv->extts_src != src)
+			return 0;
+		priv->extts_src = 0;
+		priv->nse_ctrl &= ~(src | NSE_CAPTURE_EN);
+		bcm_phy_write_exp(phydev, NSE_CTRL, priv->nse_ctrl);
+		cancel_delayed_work(&priv->extts_work);
+		return 0;
+	}
+
+	if ((req->flags & PTP_STRICT_FLAGS) &&
+	    (req->flags & PTP_EXTTS_EDGES) != edge)
+		return -EOPNOTSUPP;
+
+	/* both sources capture into the one heartbeat */
+	if (priv->extts_src && priv->extts_src != src)
+		return -EBUSY;
+
+	if (src == NSE_SYNC1_FRAMESYNC && priv->perout_active)
+		return -EBUSY;
 
 	bcm_ptp_framesync_disable(phydev, priv->nse_ctrl);
 
-	priv->nse_ctrl |= NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN;
+	priv->nse_ctrl |= src | NSE_CAPTURE_EN;
 
 	bcm_ptp_framesync_restore(phydev, priv->nse_ctrl);
 
-	priv->active_func = PTP_PF_EXTTS;
+	priv->extts_src = src;
+	priv->extts_chan = chan;
 	cancel_delayed_work(&priv->extts_work);
 	schedule_delayed_work(&priv->extts_work, 0);
 
@@ -689,12 +753,12 @@ static int bcm_ptp_enable(struct ptp_clock_info *info,
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_PEROUT:
-		if (priv->pin.func == PTP_PF_PEROUT)
+		if (priv->pins[BCM_PIN_SYNC_OUT].func == PTP_PF_PEROUT)
 			err = bcm_ptp_perout_locked(priv, &rq->perout, on);
 		break;
 	case PTP_CLK_REQ_EXTTS:
-		if (priv->pin.func == PTP_PF_EXTTS)
-			err = bcm_ptp_extts_locked(priv, on);
+		if (priv->pins[rq->extts.index].func == PTP_PF_EXTTS)
+			err = bcm_ptp_extts_locked(priv, &rq->extts, on);
 		break;
 	default:
 		err = -EOPNOTSUPP;
@@ -711,13 +775,14 @@ static int bcm_ptp_verify(struct ptp_clock_info *info, unsigned int pin,
 {
 	switch (func) {
 	case PTP_PF_NONE:
+		return 0;
 	case PTP_PF_EXTTS:
+		return chan == pin ? 0 : -EOPNOTSUPP;
 	case PTP_PF_PEROUT:
-		break;
+		return pin == BCM_PIN_SYNC_OUT ? 0 : -EOPNOTSUPP;
 	default:
 		return -EOPNOTSUPP;
 	}
-	return 0;
 }
 
 static const struct ptp_clock_info bcm_ptp_clock_info = {
@@ -731,11 +796,12 @@ static const struct ptp_clock_info bcm_ptp_clock_info = {
 	.enable		= bcm_ptp_enable,
 	.verify		= bcm_ptp_verify,
 	.do_aux_work	= bcm_ptp_do_aux_work,
-	.n_pins		= 1,
+	.n_pins		= BCM_N_PINS,
 	.n_per_out	= 1,
-	.n_ext_ts	= 1,
+	.n_ext_ts	= BCM_N_PINS,
 	.supported_perout_flags = PTP_PEROUT_DUTY_CYCLE,
-	.supported_extts_flags = PTP_STRICT_FLAGS | PTP_RISING_EDGE,
+	.supported_extts_flags = PTP_STRICT_FLAGS | PTP_RISING_EDGE |
+				 PTP_FALLING_EDGE,
 };
 
 static void bcm_ptp_txtstamp(struct mii_timestamper *mii_ts,
@@ -873,7 +939,7 @@ static int bcm_ptp_ts_info(struct mii_timestamper *mii_ts,
 void bcm_ptp_stop(struct bcm_ptp_private *priv)
 {
 	ptp_cancel_worker_sync(priv->ptp_clock);
-	bcm_ptp_cancel_func(priv);
+	bcm_ptp_cancel_all(priv);
 	cancel_delayed_work_sync(&priv->extts_work);
 	cancel_delayed_work_sync(&priv->perout_work);
 }
@@ -934,8 +1000,13 @@ struct bcm_ptp_private *bcm_ptp_probe(struct phy_device *phydev)
 
 	priv->ptp_info = bcm_ptp_clock_info;
 
-	snprintf(priv->pin.name, sizeof(priv->pin.name), "SYNC_OUT");
-	priv->ptp_info.pin_config = &priv->pin;
+	snprintf(priv->pins[BCM_PIN_SYNC_OUT].name,
+		 sizeof(priv->pins[0].name), "SYNC_OUT");
+	priv->pins[BCM_PIN_SYNC_OUT].index = BCM_PIN_SYNC_OUT;
+	snprintf(priv->pins[BCM_PIN_SYNC_IN].name,
+		 sizeof(priv->pins[0].name), "SYNC_IN");
+	priv->pins[BCM_PIN_SYNC_IN].index = BCM_PIN_SYNC_IN;
+	priv->ptp_info.pin_config = priv->pins;
 
 	INIT_DELAYED_WORK(&priv->extts_work, bcm_ptp_extts_work);
 	INIT_DELAYED_WORK(&priv->perout_work, bcm_ptp_perout_work);
