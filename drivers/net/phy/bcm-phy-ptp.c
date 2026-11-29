@@ -244,6 +244,11 @@ static void bcm_ptp_extts_collect(struct bcm_ptp_private *priv,
 	ptp_clock_event(priv->ptp_clock, &event);
 }
 
+/* LAB ONLY: switch for comparing with and without the collect, in one boot */
+static bool extts_collect = true;
+module_param(extts_collect, bool, 0644);
+MODULE_PARM_DESC(extts_collect, "LAB: collect a pending EXTTS capture before a clock read");
+
 static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 				struct ptp_system_timestamp *sts,
 				struct timespec64 *ts,
@@ -256,7 +261,8 @@ static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 	ctrl = bcm_ptp_framesync_disable(phydev, orig_ctrl);
 
 	/* the CPU framesync below would replace a pending capture */
-	bcm_ptp_extts_collect(priv, orig_ctrl);
+	if (extts_collect)
+		bcm_ptp_extts_collect(priv, orig_ctrl);
 
 	ptp_read_system_prets(sts);
 
