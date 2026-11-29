@@ -138,6 +138,8 @@ struct bcm_ptp_private {
 	bool hwts_rx;
 	u16 nse_ctrl;
 	bool pin_active;
+	bool perout_loopback;
+	bool extts_loopback;
 	struct delayed_work pin_work;
 };
 
@@ -534,6 +536,7 @@ static int bcm_ptp_cancel_func(struct bcm_ptp_private *priv)
 		return 0;
 
 	priv->pin_active = false;
+	priv->extts_loopback = false;
 
 	priv->nse_ctrl &= ~(NSE_SYNC_OUT_MASK | NSE_SYNC1_FRAMESYNC |
 			    NSE_CAPTURE_EN);
@@ -693,6 +696,53 @@ static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv, int on)
 	return 0;
 }
 
+/* SYNC_IN1 is on the SYNC_OUT pin, and also sees the pulses that the
+ * pin drives.  With loopback enabled, EXTTS on channel 0 is accepted
+ * while PEROUT is running, and timestamps PEROUT's own pulses.  There is
+ * no EXTTS work: the PEROUT work reads the clock about 1 ms after each
+ * pulse, and bcm_ptp_framesync_ts() delivers the pulse's capture first.
+ */
+static int bcm_ptp_extts_loopback_locked(struct bcm_ptp_private *priv,
+					 int on)
+{
+	struct phy_device *phydev = priv->phydev;
+
+	if (on && (!priv->perout_loopback || !priv->pin_active))
+		return -EBUSY;
+
+	if (!!on == priv->extts_loopback)
+		return 0;
+
+	if (on) {
+		bcm_ptp_framesync_disable(phydev, priv->nse_ctrl);
+		priv->nse_ctrl |= NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN;
+		bcm_ptp_framesync_restore(phydev, priv->nse_ctrl);
+	} else {
+		priv->nse_ctrl &= ~(NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN);
+		bcm_phy_write_exp(phydev, NSE_CTRL, priv->nse_ctrl);
+	}
+
+	priv->extts_loopback = on;
+
+	return 0;
+}
+
+static int bcm_ptp_perout_loopback(struct ptp_clock_info *info,
+				   unsigned int index, int on)
+{
+	struct bcm_ptp_private *priv = ptp2priv(info);
+
+	mutex_lock(&priv->mutex);
+
+	priv->perout_loopback = on;
+	if (!on)
+		bcm_ptp_extts_loopback_locked(priv, 0);
+
+	mutex_unlock(&priv->mutex);
+
+	return 0;
+}
+
 static int bcm_ptp_enable(struct ptp_clock_info *info,
 			  struct ptp_clock_request *rq, int on)
 {
@@ -709,6 +759,8 @@ static int bcm_ptp_enable(struct ptp_clock_info *info,
 	case PTP_CLK_REQ_EXTTS:
 		if (priv->pin.func == PTP_PF_EXTTS)
 			err = bcm_ptp_extts_locked(priv, on);
+		else if (priv->pin.func == PTP_PF_PEROUT)
+			err = bcm_ptp_extts_loopback_locked(priv, on);
 		break;
 	default:
 		err = -EOPNOTSUPP;
@@ -745,9 +797,11 @@ static const struct ptp_clock_info bcm_ptp_clock_info = {
 	.enable		= bcm_ptp_enable,
 	.verify		= bcm_ptp_verify,
 	.do_aux_work	= bcm_ptp_do_aux_work,
+	.perout_loopback = bcm_ptp_perout_loopback,
 	.n_pins		= 1,
 	.n_per_out	= 1,
 	.n_ext_ts	= 1,
+	.n_per_lp	= 1,
 	.supported_perout_flags = PTP_PEROUT_DUTY_CYCLE,
 	.supported_extts_flags = PTP_STRICT_FLAGS | PTP_RISING_EDGE,
 };
