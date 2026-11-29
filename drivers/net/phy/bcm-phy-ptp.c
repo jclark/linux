@@ -214,31 +214,31 @@ static void bcm_ptp_framesync(struct phy_device *phydev, u16 ctrl)
 	bcm_phy_write_exp(phydev, NSE_CTRL, ctrl | NSE_CPU_FRAMESYNC);
 }
 
-/* An external timestamp and a CPU framesync capture into the same
- * heartbeat registers, and a new capture replaces one that has not been
- * read.  Read any capture still pending and, if SYNC_IN1 was selected as
- * a framesync source in orig_ctrl, deliver it as an external timestamp.
+/* Read a capture that is still pending in the heartbeat registers.
+ * Returns true if one was read into ts.
  */
-static void bcm_ptp_extts_collect(struct bcm_ptp_private *priv,
-				  u16 orig_ctrl)
+static bool bcm_ptp_read_pending(struct phy_device *phydev,
+				 struct timespec64 *ts)
 {
-	struct phy_device *phydev = priv->phydev;
-	struct ptp_clock_event event;
-	struct timespec64 ts;
-	u16 reg;
+	int reg;
 
 	reg = bcm_phy_read_exp(phydev, INTR_STATUS);
-	if ((reg & INTC_FSYNC) == 0)
-		return;
+	if (reg < 0 || (reg & INTC_FSYNC) == 0)
+		return false;
 
-	bcm_ptp_get_framesync_ts(phydev, &ts);
+	bcm_ptp_get_framesync_ts(phydev, ts);
 
-	if ((orig_ctrl & NSE_SYNC1_FRAMESYNC) == 0)
-		return;
+	return true;
+}
+
+static void bcm_ptp_extts_event(struct bcm_ptp_private *priv,
+				const struct timespec64 *ts)
+{
+	struct ptp_clock_event event;
 
 	event.index = 0;
 	event.type = PTP_CLOCK_EXTTS;
-	event.timestamp = timespec64_to_ns(&ts);
+	event.timestamp = timespec64_to_ns(ts);
 	ptp_clock_event(priv->ptp_clock, &event);
 }
 
@@ -248,13 +248,19 @@ static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 				u16 orig_ctrl)
 {
 	struct phy_device *phydev = priv->phydev;
+	struct timespec64 extts;
+	bool have_extts = false;
 	u16 ctrl, reg;
 	int i;
 
 	ctrl = bcm_ptp_framesync_disable(phydev, orig_ctrl);
 
-	/* the CPU framesync below would replace a pending capture */
-	bcm_ptp_extts_collect(priv, orig_ctrl);
+	/* The CPU framesync below captures into the same heartbeat
+	 * registers as SYNC_IN1, so it would replace an external timestamp
+	 * that has not been read yet.
+	 */
+	if (orig_ctrl & NSE_SYNC1_FRAMESYNC)
+		have_extts = bcm_ptp_read_pending(phydev, &extts);
 
 	ptp_read_system_prets(sts);
 
@@ -273,6 +279,9 @@ static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 	}
 
 	bcm_ptp_framesync_restore(phydev, orig_ctrl);
+
+	if (have_extts)
+		bcm_ptp_extts_event(priv, &extts);
 
 	return reg & INTC_FSYNC ? 0 : -ETIMEDOUT;
 }
@@ -662,6 +671,7 @@ static void bcm_ptp_extts_work(struct work_struct *pin_work)
 {
 	struct bcm_ptp_private *priv =
 		container_of(pin_work, struct bcm_ptp_private, pin_work.work);
+	struct timespec64 ts;
 
 	mutex_lock(&priv->mutex);
 
@@ -671,7 +681,8 @@ static void bcm_ptp_extts_work(struct work_struct *pin_work)
 		return;
 	}
 
-	bcm_ptp_extts_collect(priv, priv->nse_ctrl);
+	if (bcm_ptp_read_pending(priv->phydev, &ts))
+		bcm_ptp_extts_event(priv, &ts);
 
 	mutex_unlock(&priv->mutex);
 	schedule_delayed_work(&priv->pin_work, HZ / 4);
