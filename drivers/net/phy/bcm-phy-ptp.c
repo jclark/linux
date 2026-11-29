@@ -138,6 +138,7 @@ struct bcm_ptp_private {
 	bool hwts_rx;
 	u16 nse_ctrl;
 	bool pin_active;
+	bool perout_running;
 	bool perout_loopback;
 	bool extts_loopback;
 	struct delayed_work pin_work;
@@ -568,19 +569,27 @@ static long bcm_ptp_do_aux_work(struct ptp_clock_info *info)
 	return reschedule ? 1 : -1;
 }
 
-static int bcm_ptp_cancel_func(struct bcm_ptp_private *priv)
+/* Returns true if a function was active, so pin_work must be cancelled. */
+static bool bcm_ptp_cancel_locked(struct bcm_ptp_private *priv)
 {
 	if (!priv->pin_active)
-		return 0;
+		return false;
 
 	priv->pin_active = false;
+	priv->perout_running = false;
 	priv->extts_loopback = false;
 
 	priv->nse_ctrl &= ~(NSE_SYNC_OUT_MASK | NSE_SYNC1_FRAMESYNC |
 			    NSE_CAPTURE_EN);
 	bcm_phy_write_exp(priv->phydev, NSE_CTRL, priv->nse_ctrl);
 
-	cancel_delayed_work_sync(&priv->pin_work);
+	return true;
+}
+
+static int bcm_ptp_cancel_func(struct bcm_ptp_private *priv)
+{
+	if (bcm_ptp_cancel_locked(priv))
+		cancel_delayed_work_sync(&priv->pin_work);
 
 	return 0;
 }
@@ -672,6 +681,7 @@ static int bcm_ptp_perout_locked(struct bcm_ptp_private *priv,
 		cancel_delayed_work_sync(&priv->pin_work);
 
 	priv->pin_active = true;
+	priv->perout_running = true;
 	INIT_DELAYED_WORK(&priv->pin_work, bcm_ptp_perout_work);
 	schedule_delayed_work(&priv->pin_work, 0);
 
@@ -716,6 +726,7 @@ static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv, int on)
 	bcm_ptp_framesync_restore(phydev, priv->nse_ctrl);
 
 	priv->pin_active = true;
+	priv->perout_running = false;
 	INIT_DELAYED_WORK(&priv->pin_work, bcm_ptp_extts_work);
 	schedule_delayed_work(&priv->pin_work, 0);
 
@@ -731,24 +742,25 @@ static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv, int on)
 static int bcm_ptp_extts_loopback_locked(struct bcm_ptp_private *priv,
 					 int on)
 {
-	struct phy_device *phydev = priv->phydev;
+	u16 ctrl;
+	int err;
 
 	if (on) {
-		if (!priv->perout_loopback || !priv->pin_active)
+		if (!priv->perout_loopback || !priv->perout_running)
 			return -EBUSY;
-
-		/* always write: bcm_ptp_stop() clears the capture bits
-		 * without priv->mutex
-		 */
-		bcm_ptp_framesync_disable(phydev, priv->nse_ctrl);
-		priv->nse_ctrl |= NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN;
-		bcm_ptp_framesync_restore(phydev, priv->nse_ctrl);
-		priv->extts_loopback = true;
-	} else if (priv->extts_loopback) {
-		priv->nse_ctrl &= ~(NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN);
-		bcm_phy_write_exp(phydev, NSE_CTRL, priv->nse_ctrl);
-		priv->extts_loopback = false;
+		ctrl = priv->nse_ctrl | NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN;
+	} else {
+		if (!priv->extts_loopback)
+			return 0;
+		ctrl = priv->nse_ctrl & ~(NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN);
 	}
+
+	err = bcm_phy_write_exp(priv->phydev, NSE_CTRL, ctrl);
+	if (err)
+		return err;
+
+	priv->nse_ctrl = ctrl;
+	priv->extts_loopback = on;
 
 	return 0;
 }
@@ -757,16 +769,18 @@ static int bcm_ptp_perout_loopback(struct ptp_clock_info *info,
 				   unsigned int index, int on)
 {
 	struct bcm_ptp_private *priv = ptp2priv(info);
+	int err = 0;
 
 	mutex_lock(&priv->mutex);
 
-	priv->perout_loopback = on;
 	if (!on)
-		bcm_ptp_extts_loopback_locked(priv, 0);
+		err = bcm_ptp_extts_loopback_locked(priv, 0);
+	if (!err)
+		priv->perout_loopback = on;
 
 	mutex_unlock(&priv->mutex);
 
-	return 0;
+	return err;
 }
 
 static int bcm_ptp_enable(struct ptp_clock_info *info,
@@ -966,8 +980,17 @@ static int bcm_ptp_ts_info(struct mii_timestamper *mii_ts,
 
 void bcm_ptp_stop(struct bcm_ptp_private *priv)
 {
+	bool active;
+
 	ptp_cancel_worker_sync(priv->ptp_clock);
-	bcm_ptp_cancel_func(priv);
+
+	mutex_lock(&priv->mutex);
+	active = bcm_ptp_cancel_locked(priv);
+	mutex_unlock(&priv->mutex);
+
+	/* pin_work takes priv->mutex, so wait for it after unlocking */
+	if (active)
+		cancel_delayed_work_sync(&priv->pin_work);
 }
 EXPORT_SYMBOL_GPL(bcm_ptp_stop);
 
