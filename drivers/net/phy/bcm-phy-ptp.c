@@ -215,20 +215,23 @@ static void bcm_ptp_framesync(struct phy_device *phydev, u16 ctrl)
 }
 
 /* Read a capture that is still pending in the heartbeat registers.
- * Returns true if one was read into ts.
+ * Returns 1 if one was read into ts, 0 if none is pending, or a
+ * negative error code.
  */
-static bool bcm_ptp_read_pending(struct phy_device *phydev,
-				 struct timespec64 *ts)
+static int bcm_ptp_read_pending(struct phy_device *phydev,
+				struct timespec64 *ts)
 {
 	int reg;
 
 	reg = bcm_phy_read_exp(phydev, INTR_STATUS);
-	if (reg < 0 || (reg & INTC_FSYNC) == 0)
-		return false;
+	if (reg < 0)
+		return reg;
+	if ((reg & INTC_FSYNC) == 0)
+		return 0;
 
 	bcm_ptp_get_framesync_ts(phydev, ts);
 
-	return true;
+	return 1;
 }
 
 static void bcm_ptp_extts_event(struct bcm_ptp_private *priv,
@@ -249,7 +252,7 @@ static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 {
 	struct phy_device *phydev = priv->phydev;
 	struct timespec64 extts;
-	bool have_extts = false;
+	int have_extts = 0;
 	u16 ctrl, reg;
 	int i;
 
@@ -259,8 +262,13 @@ static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 	 * registers as SYNC_IN1, so it would replace an external timestamp
 	 * that has not been read yet.
 	 */
-	if (orig_ctrl & NSE_SYNC1_FRAMESYNC)
+	if (orig_ctrl & NSE_SYNC1_FRAMESYNC) {
 		have_extts = bcm_ptp_read_pending(phydev, &extts);
+		if (have_extts < 0) {
+			bcm_ptp_framesync_restore(phydev, orig_ctrl);
+			return have_extts;
+		}
+	}
 
 	ptp_read_system_prets(sts);
 
@@ -280,7 +288,7 @@ static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 
 	bcm_ptp_framesync_restore(phydev, orig_ctrl);
 
-	if (have_extts)
+	if (have_extts > 0)
 		bcm_ptp_extts_event(priv, &extts);
 
 	return reg & INTC_FSYNC ? 0 : -ETIMEDOUT;
@@ -681,7 +689,7 @@ static void bcm_ptp_extts_work(struct work_struct *pin_work)
 		return;
 	}
 
-	if (bcm_ptp_read_pending(priv->phydev, &ts))
+	if (bcm_ptp_read_pending(priv->phydev, &ts) > 0)
 		bcm_ptp_extts_event(priv, &ts);
 
 	mutex_unlock(&priv->mutex);
