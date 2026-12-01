@@ -612,8 +612,10 @@ struct mii_regs {
 	u32 clk_csr_mask;
 };
 
-/* XGMAC: TX timestamps held for the TX path, in the order they were captured */
-#define STMMAC_XGMAC_TX_TS_NUM	8
+/* XGMAC: TX timestamps held for the TX path, in the order they were captured.
+ * As many as the MAC's own TX timestamp FIFO holds.
+ */
+#define STMMAC_XGMAC_TX_TS_NUM	16
 
 struct mac_device_info {
 	const struct stmmac_ops *mac;
