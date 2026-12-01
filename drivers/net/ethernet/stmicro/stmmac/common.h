@@ -612,6 +612,11 @@ struct mii_regs {
 	u32 clk_csr_mask;
 };
 
+/* XGMAC: TX timestamps held for the TX path, in the order they were captured.
+ * As many as the MAC's own TX timestamp FIFO holds.
+ */
+#define STMMAC_XGMAC_TX_TS_NUM	16
+
 struct mac_device_info {
 	const struct stmmac_ops *mac;
 	const struct stmmac_desc_ops *desc;
@@ -645,6 +650,15 @@ struct mac_device_info {
 	 * mask/enable registers.
 	 */
 	spinlock_t irq_ctrl_lock;
+
+	/* XGMAC: serialises the reads of the timestamp status register that
+	 * clear status, and protects the TX timestamps read by them and not
+	 * yet collected by the TX path, oldest first.
+	 */
+	spinlock_t ts_status_lock;
+	u64 tx_ts[STMMAC_XGMAC_TX_TS_NUM];
+	unsigned int tx_ts_first;
+	unsigned int tx_ts_count;
 };
 
 struct stmmac_rx_routing {

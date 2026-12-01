@@ -18,6 +18,7 @@ static void dwxgmac2_core_init(struct mac_device_info *hw,
 			       struct net_device *dev)
 {
 	void __iomem *ioaddr = hw->pcsr;
+	unsigned long flags;
 	u32 tx, rx;
 
 	tx = readl(ioaddr + XGMAC_TX_CONFIG);
@@ -26,6 +27,11 @@ static void dwxgmac2_core_init(struct mac_device_info *hw,
 	writel(tx | XGMAC_CORE_INIT_TX, ioaddr + XGMAC_TX_CONFIG);
 	writel(rx | XGMAC_CORE_INIT_RX, ioaddr + XGMAC_RX_CONFIG);
 	writel(XGMAC_INT_DEFAULT_EN, ioaddr + XGMAC_INT_EN);
+
+	/* The packets of the TX timestamps that are still held are gone */
+	spin_lock_irqsave(&hw->ts_status_lock, flags);
+	hw->tx_ts_count = 0;
+	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
 }
 
 static void dwxgmac2_irq_modify(struct mac_device_info *hw, u32 disable,
@@ -1140,17 +1146,92 @@ re_enable:
 	return ret;
 }
 
-static int dwxgmac2_get_mac_tx_timestamp(struct mac_device_info *hw, u64 *ts)
+/* Read the timestamp status register and deal with everything that the read
+ * reports. Reading it clears the auxiliary snapshot status and with it the
+ * timestamp interrupt, so the interrupt handler and the TX path both come
+ * through here. smtg_crosststamp() in dwmac-socfpga reads the register
+ * directly: it refuses to run while an external timestamp channel is
+ * enabled, the only time the timestamp interrupt is enabled. Called with
+ * ts_status_lock held.
+ */
+static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 {
+	struct mac_device_info *hw = priv->hw;
 	void __iomem *ioaddr = hw->pcsr;
-	u32 value;
+	u32 status;
+	u64 ts;
 
-	if (readl_poll_timeout_atomic(ioaddr + XGMAC_TIMESTAMP_STATUS,
-				      value, value & XGMAC_TXTSC, 100, 10000))
+	status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
+
+	/* Reading the TX timestamp clears XGMAC_TXTSC, which also asserts the
+	 * timestamp interrupt. Hold it for dwxgmac2_get_mac_tx_timestamp(),
+	 * after any held before it. If too many are held, drop the oldest.
+	 */
+	if (status & XGMAC_TXTSC) {
+		ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) & XGMAC_TXTSSTSLO;
+		ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) * 1000000000ULL;
+
+		if (hw->tx_ts_count == STMMAC_XGMAC_TX_TS_NUM) {
+			hw->tx_ts_first = (hw->tx_ts_first + 1) %
+					  STMMAC_XGMAC_TX_TS_NUM;
+			hw->tx_ts_count--;
+		}
+		hw->tx_ts[(hw->tx_ts_first + hw->tx_ts_count) %
+			  STMMAC_XGMAC_TX_TS_NUM] = ts;
+		hw->tx_ts_count++;
+	}
+}
+
+void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
+{
+	void __iomem *ioaddr = priv->hw->pcsr;
+	unsigned long flags;
+
+	if (!(readl(ioaddr + XGMAC_INT_STATUS) & XGMAC_INT_TSIS))
+		return;
+
+	/* The interrupt is enabled only while an external timestamp channel
+	 * is enabled, and is disabled under ts_status_lock: test it under the
+	 * lock, so that nothing is read once it has been disabled.
+	 */
+	spin_lock_irqsave(&priv->hw->ts_status_lock, flags);
+	if (readl(ioaddr + XGMAC_INT_EN) & XGMAC_TSIE)
+		dwxgmac2_timestamp_status(priv);
+	spin_unlock_irqrestore(&priv->hw->ts_status_lock, flags);
+}
+
+/* Take the oldest TX timestamp, if there is one. Read the MAC only when none
+ * is held, so that the timestamps are taken in the order they were captured.
+ */
+static bool dwxgmac2_take_tx_timestamp(struct stmmac_priv *priv, u64 *ts)
+{
+	struct mac_device_info *hw = priv->hw;
+	unsigned long flags;
+	bool found;
+
+	spin_lock_irqsave(&hw->ts_status_lock, flags);
+	if (!hw->tx_ts_count)
+		dwxgmac2_timestamp_status(priv);
+	found = hw->tx_ts_count;
+	if (found) {
+		*ts = hw->tx_ts[hw->tx_ts_first];
+		hw->tx_ts_first = (hw->tx_ts_first + 1) %
+				  STMMAC_XGMAC_TX_TS_NUM;
+		hw->tx_ts_count--;
+	}
+	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
+
+	return found;
+}
+
+static int dwxgmac2_get_mac_tx_timestamp(struct stmmac_priv *priv, u64 *ts)
+{
+	bool found;
+
+	if (read_poll_timeout_atomic(dwxgmac2_take_tx_timestamp, found, found,
+				     100, 10000, false, priv, ts))
 		return -EBUSY;
 
-	*ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) & XGMAC_TXTSSTSLO;
-	*ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) * 1000000000ULL;
 	return 0;
 }
 
