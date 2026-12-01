@@ -508,8 +508,8 @@ struct stmmac_hwtimestamp {
 			    struct ptp_system_timestamp *sts);
 	void (*get_ptptime)(void __iomem *ioaddr, u64 *ptp_time);
 	void (*timestamp_interrupt)(struct stmmac_priv *priv);
-	/* Enable the interrupt that reports auxiliary snapshots, on cores
-	 * that do not leave it enabled all the time
+	/* Enable or disable the interrupt that reports auxiliary snapshots,
+	 * on cores that enable it only while a channel is enabled
 	 */
 	void (*aux_snapshot_irq)(struct stmmac_priv *priv, bool enable);
 	void (*hwtstamp_correct_latency)(struct stmmac_priv *priv);

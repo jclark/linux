@@ -3817,8 +3817,6 @@ static void stmmac_free_irq(struct net_device *dev,
 	struct stmmac_msi *msi = priv->msi;
 	int j;
 
-	stmmac_ptp_mac_irq_ready(priv, false);
-
 	switch (irq_err) {
 	case REQ_IRQ_ERR_ALL:
 		irq_idx = priv->plat->tx_queues_to_use;
@@ -4099,9 +4097,6 @@ static int stmmac_request_irq(struct net_device *dev)
 		ret = stmmac_request_irq_multi_msi(dev);
 	else
 		ret = stmmac_request_irq_single(dev);
-
-	if (!ret)
-		stmmac_ptp_mac_irq_ready(priv, true);
 
 	return ret;
 }
@@ -8582,16 +8577,12 @@ int stmmac_resume(struct device *dev)
 	}
 
 	if (priv->ptp_enabled) {
-		if (stmmac_init_ptp_clk_freq(priv)) {
-			stmmac_ptp_restore_extts(priv, false);
+		if (stmmac_init_ptp_clk_freq(priv))
 			goto init_coalesce;
-		}
 
 		ret = stmmac_init_timestamping(priv);
 		if (ret)
 			goto error_stop_dma;
-
-		stmmac_ptp_restore_extts(priv, true);
 
 		ret = stmmac_setup_est(priv);
 		if (ret)
