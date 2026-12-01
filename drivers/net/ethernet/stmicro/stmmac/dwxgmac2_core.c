@@ -7,6 +7,7 @@
 #include <linux/bitrev.h>
 #include <linux/crc32.h>
 #include <linux/iopoll.h>
+#include <linux/ptp_clock_kernel.h>
 #include "stmmac.h"
 #include "stmmac_fpe.h"
 #include "stmmac_ptp.h"
@@ -1158,7 +1159,9 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 {
 	struct mac_device_info *hw = priv->hw;
 	void __iomem *ioaddr = hw->pcsr;
-	u32 status;
+	u32 status, num_snapshot, acr, i;
+	struct ptp_clock_event event;
+	unsigned long flags;
 	u64 ts;
 
 	status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
@@ -1180,6 +1183,34 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 			  STMMAC_XGMAC_TX_TS_NUM] = ts;
 		hw->tx_ts_count++;
 	}
+
+	/* Without an external timestamp channel, the snapshots in the FIFO
+	 * belong to a cross-timestamp.
+	 */
+	if (!(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) ||
+	    !priv->ptp_clock)
+		return;
+
+	num_snapshot = FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, status);
+	if (!num_snapshot)
+		return;
+
+	/* The channel may have been disabled since the flag was tested */
+	acr = readl(priv->ptpaddr + PTP_ACR);
+	if (!FIELD_GET(PTP_ACR_MASK, acr))
+		return;
+
+	event.type = PTP_CLOCK_EXTTS;
+	event.index = ilog2(FIELD_GET(PTP_ACR_MASK, acr));
+
+	for (i = 0; i < num_snapshot; i++) {
+		read_lock_irqsave(&priv->ptp_lock, flags);
+		stmmac_get_ptptime(priv, priv->ptpaddr, &ts);
+		read_unlock_irqrestore(&priv->ptp_lock, flags);
+
+		event.timestamp = ts;
+		ptp_clock_event(priv->ptp_clock, &event);
+	}
 }
 
 void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
@@ -1198,6 +1229,16 @@ void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
 	if (readl(ioaddr + XGMAC_INT_EN) & XGMAC_TSIE)
 		dwxgmac2_timestamp_status(priv);
 	spin_unlock_irqrestore(&priv->hw->ts_status_lock, flags);
+}
+
+/* The timestamp interrupt is not enabled by default: a TX timestamp holds it
+ * asserted until the timestamp is read, and only an external timestamp
+ * channel needs it. Called with ts_status_lock held.
+ */
+void dwxgmac2_aux_snapshot_irq(struct stmmac_priv *priv, bool enable)
+{
+	stmmac_mac_irq_modify(priv, enable ? 0 : XGMAC_TSIE,
+			      enable ? XGMAC_TSIE : 0);
 }
 
 /* Take the oldest TX timestamp, if there is one. Read the MAC only when none
