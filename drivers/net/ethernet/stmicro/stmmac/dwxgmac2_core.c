@@ -31,7 +31,7 @@ static void dwxgmac2_core_init(struct mac_device_info *hw,
 
 	/* The packets of the TX timestamps that are still held are gone */
 	spin_lock_irqsave(&hw->ts_status_lock, flags);
-	hw->tx_ts_count = 0;
+	kfifo_reset(&hw->tx_ts);
 	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
 }
 
@@ -1147,13 +1147,10 @@ re_enable:
 	return ret;
 }
 
-/* Read the timestamp status register and deal with everything that the read
- * reports. Reading it clears the auxiliary snapshot status and with it the
- * timestamp interrupt, so the interrupt handler and the TX path both come
- * through here. smtg_crosststamp() in dwmac-socfpga reads the register
- * directly: it refuses to run while an external timestamp channel is
- * enabled, the only time the timestamp interrupt is enabled. Called with
- * ts_status_lock held.
+/* A read of the timestamp status register clears the timestamp interrupt
+ * status, so the interrupt handler and the TX path both read it here, with
+ * ts_status_lock held. smtg_crosststamp() reads it only while the interrupt is
+ * disabled.
  */
 static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 {
@@ -1166,22 +1163,16 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 
 	status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
 
-	/* Reading the TX timestamp clears XGMAC_TXTSC, which also asserts the
-	 * timestamp interrupt. Hold it for dwxgmac2_get_mac_tx_timestamp(),
-	 * after any held before it. If too many are held, drop the oldest.
+	/* A waiting TX timestamp holds the interrupt asserted until it is read:
+	 * read it and keep it for the TX path.
 	 */
 	if (status & XGMAC_TXTSC) {
 		ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) & XGMAC_TXTSSTSLO;
 		ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) * 1000000000ULL;
 
-		if (hw->tx_ts_count == STMMAC_XGMAC_TX_TS_NUM) {
-			hw->tx_ts_first = (hw->tx_ts_first + 1) %
-					  STMMAC_XGMAC_TX_TS_NUM;
-			hw->tx_ts_count--;
-		}
-		hw->tx_ts[(hw->tx_ts_first + hw->tx_ts_count) %
-			  STMMAC_XGMAC_TX_TS_NUM] = ts;
-		hw->tx_ts_count++;
+		if (kfifo_is_full(&hw->tx_ts))
+			kfifo_skip(&hw->tx_ts);
+		kfifo_put(&hw->tx_ts, ts);
 	}
 
 	/* Without an external timestamp channel, the snapshots in the FIFO
@@ -1195,8 +1186,10 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 	if (!num_snapshot)
 		return;
 
-	/* The channel may have been disabled since the flag was tested */
 	acr = readl(priv->ptpaddr + PTP_ACR);
+	/* stmmac_enable() sets the flag before it writes the channel to
+	 * PTP_ACR, so it is possible that no channel is selected.
+	 */
 	if (!FIELD_GET(PTP_ACR_MASK, acr))
 		return;
 
@@ -1221,9 +1214,9 @@ void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
 	if (!(readl(ioaddr + XGMAC_INT_STATUS) & XGMAC_INT_TSIS))
 		return;
 
-	/* The interrupt is enabled only while an external timestamp channel
-	 * is enabled, and is disabled under ts_status_lock: test it under the
-	 * lock, so that nothing is read once it has been disabled.
+	/* Read the status only while the timestamp interrupt is enabled. The
+	 * read clears the interrupt status, which the dwmac-socfpga
+	 * cross-timestamp polls.
 	 */
 	spin_lock_irqsave(&priv->hw->ts_status_lock, flags);
 	if (readl(ioaddr + XGMAC_INT_EN) & XGMAC_TSIE)
@@ -1231,18 +1224,8 @@ void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
 	spin_unlock_irqrestore(&priv->hw->ts_status_lock, flags);
 }
 
-/* The timestamp interrupt is not enabled by default: a TX timestamp holds it
- * asserted until the timestamp is read, and only an external timestamp
- * channel needs it. Called with ts_status_lock held.
- */
-void dwxgmac2_aux_snapshot_irq(struct stmmac_priv *priv, bool enable)
-{
-	stmmac_mac_irq_modify(priv, enable ? 0 : XGMAC_TSIE,
-			      enable ? XGMAC_TSIE : 0);
-}
-
-/* Take the oldest TX timestamp, if there is one. Read the MAC only when none
- * is held, so that the timestamps are taken in the order they were captured.
+/* Take the oldest TX timestamp. Read the MAC only when none is held, to keep
+ * them in the order they were captured.
  */
 static bool dwxgmac2_take_tx_timestamp(struct stmmac_priv *priv, u64 *ts)
 {
@@ -1251,15 +1234,9 @@ static bool dwxgmac2_take_tx_timestamp(struct stmmac_priv *priv, u64 *ts)
 	bool found;
 
 	spin_lock_irqsave(&hw->ts_status_lock, flags);
-	if (!hw->tx_ts_count)
+	if (kfifo_is_empty(&hw->tx_ts))
 		dwxgmac2_timestamp_status(priv);
-	found = hw->tx_ts_count;
-	if (found) {
-		*ts = hw->tx_ts[hw->tx_ts_first];
-		hw->tx_ts_first = (hw->tx_ts_first + 1) %
-				  STMMAC_XGMAC_TX_TS_NUM;
-		hw->tx_ts_count--;
-	}
+	found = kfifo_get(&hw->tx_ts, ts);
 	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
 
 	return found;

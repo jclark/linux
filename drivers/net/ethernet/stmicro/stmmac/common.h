@@ -12,6 +12,7 @@
 #define __COMMON_H__
 
 #include <linux/etherdevice.h>
+#include <linux/kfifo.h>
 #include <linux/netdevice.h>
 #include <linux/stmmac.h>
 #include <linux/phy.h>
@@ -612,9 +613,7 @@ struct mii_regs {
 	u32 clk_csr_mask;
 };
 
-/* XGMAC: TX timestamps held for the TX path, in the order they were captured.
- * As many as the MAC's own TX timestamp FIFO holds.
- */
+/* XGMAC: TX timestamps held for the TX path, as many as the MAC's FIFO holds */
 #define STMMAC_XGMAC_TX_TS_NUM	16
 
 struct mac_device_info {
@@ -651,14 +650,11 @@ struct mac_device_info {
 	 */
 	spinlock_t irq_ctrl_lock;
 
-	/* XGMAC: serialises the reads of the timestamp status register that
-	 * clear status, and protects the TX timestamps read by them and not
-	 * yet collected by the TX path, oldest first.
+	/* XGMAC: serialises the reads of the timestamp status register, and
+	 * protects tx_ts.
 	 */
 	spinlock_t ts_status_lock;
-	u64 tx_ts[STMMAC_XGMAC_TX_TS_NUM];
-	unsigned int tx_ts_first;
-	unsigned int tx_ts_count;
+	DECLARE_KFIFO(tx_ts, u64, STMMAC_XGMAC_TX_TS_NUM);
 };
 
 struct stmmac_rx_routing {

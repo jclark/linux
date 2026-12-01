@@ -7,6 +7,7 @@
 
   Author: Rayagond Kokatanur <rayagond@vayavyalabs.com>
 *******************************************************************************/
+#include "dwxgmac2.h"
 #include "stmmac.h"
 #include "stmmac_est.h"
 #include "stmmac_ptp.h"
@@ -207,7 +208,6 @@ static int stmmac_enable(struct ptp_clock_info *ptp,
 		break;
 	}
 	case PTP_CLK_REQ_EXTTS: {
-		struct mac_device_info *hw = priv->hw;
 		u8 channel;
 
 		mutex_lock(&priv->aux_ts_lock);
@@ -215,44 +215,39 @@ static int stmmac_enable(struct ptp_clock_info *ptp,
 		channel = ilog2(FIELD_GET(PTP_ACR_MASK, acr_value));
 		acr_value &= ~PTP_ACR_MASK;
 
-		if (on && FIELD_GET(PTP_ACR_MASK, acr_value)) {
-			netdev_err(priv->dev,
-				   "Cannot enable auxiliary snapshot %d as auxiliary snapshot %d is already enabled",
-				rq->extts.index, channel);
-			mutex_unlock(&priv->aux_ts_lock);
-			return -EBUSY;
-		}
+		if (on) {
+			if (FIELD_GET(PTP_ACR_MASK, acr_value)) {
+				netdev_err(priv->dev,
+					   "Cannot enable auxiliary snapshot %d as auxiliary snapshot %d is already enabled",
+					rq->extts.index, channel);
+				mutex_unlock(&priv->aux_ts_lock);
+				return -EBUSY;
+			}
 
-		/* Stop reporting snapshots and disable every channel. The
-		 * snapshot readers of XGMAC hold ts_status_lock, so none of
-		 * them is part way through the FIFO after this.
-		 */
-		spin_lock_irqsave(&hw->ts_status_lock, flags);
-		priv->plat->flags &= ~STMMAC_FLAG_EXT_SNAPSHOT_EN;
-		stmmac_aux_snapshot_irq(priv, priv, false);
-		writel(acr_value | (on ? PTP_ACR_ATSFC : 0), ptpaddr + PTP_ACR);
-		spin_unlock_irqrestore(&hw->ts_status_lock, flags);
-
-		/* Wait for the FIFO clear to finish, so that no stale snapshot
-		 * is reported, then report the snapshots of the new channel.
-		 */
-		ret = 0;
-		if (on)
-			ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
-						 !(acr_value & PTP_ACR_ATSFC),
-						 10, 10000);
-		if (on && !ret) {
-			spin_lock_irqsave(&hw->ts_status_lock, flags);
 			priv->plat->flags |= STMMAC_FLAG_EXT_SNAPSHOT_EN;
-			stmmac_aux_snapshot_irq(priv, priv, true);
+
 			/* Enable External snapshot trigger */
-			writel(acr_value | PTP_ACR_ATSEN(rq->extts.index),
-			       ptpaddr + PTP_ACR);
-			spin_unlock_irqrestore(&hw->ts_status_lock, flags);
+			acr_value |= PTP_ACR_ATSEN(rq->extts.index);
+			acr_value |= PTP_ACR_ATSFC;
+		} else {
+			priv->plat->flags &= ~STMMAC_FLAG_EXT_SNAPSHOT_EN;
 		}
+
+		/* On XGMAC a TX timestamp also asserts the timestamp interrupt,
+		 * so enable it only while an external timestamp channel is
+		 * enabled.
+		 */
+		if (priv->plat->core_type == DWMAC_CORE_XGMAC)
+			stmmac_mac_irq_modify(priv, on ? 0 : XGMAC_TSIE,
+					      on ? XGMAC_TSIE : 0);
 		netdev_dbg(priv->dev, "Auxiliary Snapshot %d %s.\n",
 			   rq->extts.index, on ? "enabled" : "disabled");
+		writel(acr_value, ptpaddr + PTP_ACR);
 		mutex_unlock(&priv->aux_ts_lock);
+		/* wait for auxts fifo clear to finish */
+		ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
+					 !(acr_value & PTP_ACR_ATSFC),
+					 10, 10000);
 		break;
 	}
 
