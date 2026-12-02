@@ -1000,14 +1000,14 @@ static int am65_cpts_gtc_push_select(struct am65_cpts *cpts)
 }
 
 /*
- * Read the FIFO until it is empty, then accept the next push event. One
- * __am65_cpts_fifo_read() takes at most AM65_CPTS_FIFO_DEPTH events, and after
- * a burst of push edges (a request that wakes up late leaves the input enabled
- * for many periods) more can be waiting. A push event left behind would be
- * taken for the next attempt's. With the push input disabled no new push
- * events arrive, so after enough passes every old one has been read even if
- * packet events keep the FIFO busy. The lock is dropped between passes; a push
- * event read meanwhile by the IRQ thread is ignored, as nothing is armed.
+ * Read the FIFO until it is empty, then accept the next push event. A push
+ * event left in the FIFO would be taken for the next attempt's. One
+ * __am65_cpts_fifo_read() takes at most AM65_CPTS_FIFO_DEPTH events, and
+ * events can keep arriving while it runs, so it may take more than one pass.
+ * If the FIFO is still not empty after AM65_CPTS_GTC_PUSH_DRAIN_PASSES
+ * passes, the request fails with -EBUSY. The lock is dropped between passes;
+ * a push event read meanwhile by the IRQ thread is ignored, as nothing is
+ * armed.
  */
 static int am65_cpts_gtc_push_arm(struct am65_cpts *cpts)
 {
