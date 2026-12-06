@@ -27,7 +27,9 @@
 #define SYSMGR_EMACGRP_CTRL_PHYSEL_WIDTH 2
 #define SYSMGR_EMACGRP_CTRL_PHYSEL_MASK 0x00000003
 #define SYSMGR_EMACGRP_CTRL_PTP_REF_CLK_MASK 0x00000010
-#define SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_CLK_MASK 0x00000100
+#define SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK 0x00000100
+#define SYSMGR_GEN10_EMAC_GLOBAL_REG	0x00000040
+#define SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL	0x00000001
 #define SYSMGR_AGILEX5_TSN_PPSTRIG_SEL BIT(4)
 
 #define SYSMGR_FPGAGRP_MODULE_REG  0x00000028
@@ -461,6 +463,53 @@ static int socfpga_gen5_set_phy_mode(struct socfpga_dwmac *dwmac,
 	return 0;
 }
 
+/* On Arria 10 and later the source of the PTP reference clock is selected by
+ * a single bit, ptp_clk_sel in the System Manager's emac_global register,
+ * shared by all three EMACs. It is meant to be set before the EMACs leave
+ * reset. This EMAC is in reset here, but another one may already be running,
+ * and setting the bit switches that one's clock too; so the property belongs
+ * on every enabled EMAC, or the boot firmware sets the bit. Never clear it:
+ * the boot firmware or another EMAC with the property may have set it.
+ * Without the property, only warn if it is set.
+ *
+ * The boot firmware may refuse access to the register (on SoCs where the
+ * System Manager is reached through the secure monitor). Then the EMAC still
+ * works, with its PTP clock from the Clock Manager, so only report it.
+ */
+static void socfpga_gen10_set_ptp_clk_sel(struct socfpga_dwmac *dwmac,
+					  struct device *dev)
+{
+	struct regmap *sys_mgr_base_addr = dwmac->sys_mgr_base_addr;
+	u32 global;
+	int ret;
+
+	ret = regmap_read(sys_mgr_base_addr, SYSMGR_GEN10_EMAC_GLOBAL_REG,
+			  &global);
+	if (ret) {
+		if (dwmac->f2h_ptp_ref_clk)
+			dev_err(dev, "cannot read the PTP clock select (%d), so cannot select the FPGA clock\n",
+				ret);
+		return;
+	}
+
+	if (!dwmac->f2h_ptp_ref_clk) {
+		if (global & SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL)
+			dev_warn(dev, "PTP reference clock is from the FPGA, but altr,f2h_ptp_ref_clk is not set\n");
+		return;
+	}
+
+	if (global & SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL)
+		return;
+
+	ret = regmap_write(sys_mgr_base_addr, SYSMGR_GEN10_EMAC_GLOBAL_REG,
+			   global | SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL);
+	if (ret)
+		dev_err(dev, "cannot set the PTP clock select (%d), so cannot select the FPGA clock\n",
+			ret);
+	else
+		dev_info(dev, "PTP reference clock of all EMACs now from the FPGA\n");
+}
+
 static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 				      struct device *dev)
 {
@@ -484,22 +533,28 @@ static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 	reset_control_assert(dwmac->stmmac_ocp_rst);
 	reset_control_assert(dwmac->stmmac_rst);
 
+	socfpga_gen10_set_ptp_clk_sel(dwmac, dev);
+
 	regmap_read(sys_mgr_base_addr, reg_offset, &ctrl);
 	ctrl &= ~(SYSMGR_EMACGRP_CTRL_PHYSEL_MASK);
 	ctrl |= val;
+
+	if (phymode == PHY_INTERFACE_MODE_MII ||
+	    phymode == PHY_INTERFACE_MODE_GMII ||
+	    phymode == PHY_INTERFACE_MODE_SGMII)
+		ctrl |= SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
+	else
+		ctrl &= ~SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
 
 	if (dwmac->f2h_ptp_ref_clk ||
 	    phymode == PHY_INTERFACE_MODE_MII ||
 	    phymode == PHY_INTERFACE_MODE_GMII ||
 	    phymode == PHY_INTERFACE_MODE_SGMII) {
-		ctrl |= SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_CLK_MASK;
 		regmap_read(sys_mgr_base_addr, SYSMGR_FPGAINTF_EMAC_REG,
 			    &module);
 		module |= (SYSMGR_FPGAINTF_EMAC_BIT << reg_shift);
 		regmap_write(sys_mgr_base_addr, SYSMGR_FPGAINTF_EMAC_REG,
 			     module);
-	} else {
-		ctrl &= ~SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_CLK_MASK;
 	}
 
 	/* Take the trigger of auxiliary snapshot 1 from the FPGA fabric, or
