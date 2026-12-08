@@ -210,6 +210,14 @@ static int stmmac_enable(struct ptp_clock_info *ptp,
 	case PTP_CLK_REQ_EXTTS: {
 		u8 channel;
 
+		/* On XGMAC the internal trigger's snapshots all go to the
+		 * cross-timestamp, so its input cannot be an external channel.
+		 */
+		if (on && priv->plat->core_type == DWMAC_CORE_XGMAC &&
+		    (priv->plat->int_snapshot_num &
+		     PTP_ACR_ATSEN(rq->extts.index)))
+			return -EBUSY;
+
 		mutex_lock(&priv->aux_ts_lock);
 		acr_value = readl(ptpaddr + PTP_ACR);
 		channel = ilog2(FIELD_GET(PTP_ACR_MASK, acr_value));
