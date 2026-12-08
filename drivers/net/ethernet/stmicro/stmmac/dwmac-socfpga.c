@@ -299,64 +299,76 @@ static void get_smtgtime(struct mii_bus *mii, int smtg_addr, u64 *smtg_time)
 	*smtg_time = ns;
 }
 
+/* EXPERIMENT counters, /sys/module/dwmac_altr_socfpga/parameters/xts_dbg:
+ * [0] calls, [1] with an external channel on, [2] timeouts, [3] snapshot
+ * outside the PHC times read before and after the trigger.
+ */
+static unsigned int xts_dbg[4];
+static int xts_dbg_n = ARRAY_SIZE(xts_dbg);
+module_param_array(xts_dbg, uint, &xts_dbg_n, 0444);
+
 static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 			    void *ctx)
 {
 	struct stmmac_priv *priv = (struct stmmac_priv *)ctx;
-	u32 num_snapshot, gpio_value, acr_value;
 	void __iomem *ptpaddr = priv->ptpaddr;
 	void __iomem *ioaddr = priv->hw->pcsr;
+	u32 gpio_value, acr_value, int_bit;
+	u64 smtg_time = 0, ptp_time = 0;
+	u64 before, after;
 	unsigned long flags;
-	u64 smtg_time = 0;
-	u64 ptp_time = 0;
-	int i, ret;
-	u32 v;
+	bool ext, done;
+	int ret;
 
-	/* Hold the lock until the snapshot has been read, so that an external
-	 * timestamp channel cannot be enabled in the middle.
-	 */
-	mutex_lock(&priv->aux_ts_lock);
-
-	/* Both internal crosstimestamping and external triggered event
-	 * timestamping cannot be run concurrently.
-	 */
-	if (priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) {
-		mutex_unlock(&priv->aux_ts_lock);
-		return -EBUSY;
-	}
-
-	/* Enable Internal snapshot trigger */
-	acr_value = readl(ptpaddr + PTP_ACR);
-	acr_value &= ~PTP_ACR_MASK;
 	switch (priv->plat->int_snapshot_num) {
 	case AUX_SNAPSHOT0:
-		acr_value |= PTP_ACR_ATSEN0;
+		int_bit = PTP_ACR_ATSEN0;
 		break;
 	case AUX_SNAPSHOT1:
-		acr_value |= PTP_ACR_ATSEN1;
+		int_bit = PTP_ACR_ATSEN1;
 		break;
 	case AUX_SNAPSHOT2:
-		acr_value |= PTP_ACR_ATSEN2;
+		int_bit = PTP_ACR_ATSEN2;
 		break;
 	case AUX_SNAPSHOT3:
-		acr_value |= PTP_ACR_ATSEN3;
+		int_bit = PTP_ACR_ATSEN3;
 		break;
 	default:
-		mutex_unlock(&priv->aux_ts_lock);
 		return -EINVAL;
 	}
-	writel(acr_value, ptpaddr + PTP_ACR);
 
-	/* Clear FIFO */
+	/* Hold the lock until the system counter has been read, so that no
+	 * other trigger replaces the hub's capture, and an external channel
+	 * is not switched in the middle.
+	 */
+	mutex_lock(&priv->aux_ts_lock);
+	xts_dbg[0]++;
+
+	/* EXPERIMENT: with an external timestamp channel on, add the internal
+	 * trigger to it, and let the snapshot reader sort the entries by
+	 * trigger. Without, as before: only the internal trigger, FIFO cleared.
+	 */
+	ext = priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN;
 	acr_value = readl(ptpaddr + PTP_ACR);
-	acr_value |= PTP_ACR_ATSFC;
-	writel(acr_value, ptpaddr + PTP_ACR);
-	ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
-				 !(acr_value & PTP_ACR_ATSFC), 10, 10000);
-	if (ret) {
-		mutex_unlock(&priv->aux_ts_lock);
-		return ret;
+	if (ext) {
+		xts_dbg[1]++;
+		acr_value |= int_bit;
+		writel(acr_value, ptpaddr + PTP_ACR);
+	} else {
+		acr_value &= ~PTP_ACR_MASK;
+		acr_value |= int_bit | PTP_ACR_ATSFC;
+		writel(acr_value, ptpaddr + PTP_ACR);
+		ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
+					 !(acr_value & PTP_ACR_ATSFC), 10, 10000);
+		if (ret)
+			goto out;
 	}
+
+	dwxgmac2_aux_int_snapshot(priv, true, false, NULL);
+
+	read_lock_irqsave(&priv->ptp_lock, flags);
+	stmmac_get_systime(priv, ptpaddr, &before, NULL);
+	read_unlock_irqrestore(&priv->ptp_lock, flags);
 
 	/* Trigger Internal snapshot signal. Create a rising edge by just toggle
 	 * the GPO0 to low and back to high.
@@ -367,41 +379,37 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	gpio_value |= XGMAC_GPIO_GPO0;
 	writel(gpio_value, ioaddr + XGMAC_GPIO_STATUS);
 
-	/* Poll for the snapshot. The TX path reads the timestamp status
-	 * register too, and that clears the timestamp interrupt status, so
-	 * poll the number of snapshots in the FIFO.
-	 */
-	ret = readl_poll_timeout(ioaddr + XGMAC_TIMESTAMP_STATUS, v,
-				 FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, v),
-				 100, 10000);
+	ret = read_poll_timeout(dwxgmac2_aux_int_snapshot, done, done, 100,
+				10000, false, priv, false, false, &ptp_time);
 	if (ret) {
+		dwxgmac2_aux_int_snapshot(priv, false, true, &ptp_time);
+		xts_dbg[2]++;
 		netdev_err(priv->dev, "%s: Wait for time sync operation timeout\n",
 			   __func__);
-		mutex_unlock(&priv->aux_ts_lock);
-		return ret;
+		goto out;
 	}
 
+	read_lock_irqsave(&priv->ptp_lock, flags);
+	stmmac_get_systime(priv, ptpaddr, &after, NULL);
+	read_unlock_irqrestore(&priv->ptp_lock, flags);
+	if (ptp_time < before || ptp_time > after) {
+		xts_dbg[3]++;
+		pr_info_ratelimited("xts: snapshot %llu outside %llu..%llu\n",
+				    ptp_time, before, after);
+	}
+
+	*device = ns_to_ktime(ptp_time);
 	*system = (struct system_counterval_t) {
 		.cycles = 0,
 		.cs_id = CSID_ARM_ARCH_COUNTER,
 		.use_nsecs = false,
 	};
-
-	num_snapshot = FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, v);
-
-	/* Repeat until the timestamps are from the FIFO last segment */
-	for (i = 0; i < num_snapshot; i++) {
-		read_lock_irqsave(&priv->ptp_lock, flags);
-		stmmac_get_ptptime(priv, ptpaddr, &ptp_time);
-		*device = ns_to_ktime(ptp_time);
-		read_unlock_irqrestore(&priv->ptp_lock, flags);
-	}
-	mutex_unlock(&priv->aux_ts_lock);
-
 	get_smtgtime(priv->mii, SMTG_MDIO_ADDR, &smtg_time);
 	system->cycles = smtg_time;
-
-	return 0;
+	ret = 0;
+out:
+	mutex_unlock(&priv->aux_ts_lock);
+	return ret;
 }
 
 static int socfpga_gen5_set_phy_mode(struct socfpga_dwmac *dwmac,

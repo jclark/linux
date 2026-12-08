@@ -1147,64 +1147,175 @@ re_enable:
 	return ret;
 }
 
+/* EXPERIMENT (dwmac-socfpga-crosststamp-extts): counters of what the
+ * auxiliary snapshot FIFO gave, in /sys/module/stmmac/parameters/aux_dbg:
+ * [0..15] entries by ATSSTN value, [16] ATSSTM seen, [17] a second status read
+ * gave another ATSSTN, [18] internal entries given to a cross-timestamp,
+ * [19] internal entries with no cross-timestamp waiting, [20] external events
+ * reported, [21] entries with no trigger bit.
+ */
+static unsigned int aux_dbg[22];
+static int aux_dbg_n = ARRAY_SIZE(aux_dbg);
+module_param_array(aux_dbg, uint, &aux_dbg_n, 0444);
+
+static void dwxgmac2_aux_snapshot(struct stmmac_priv *priv, u32 trig, u64 ts)
+{
+	struct mac_device_info *hw = priv->hw;
+	u32 int_trig = 0, ext_trig, acr;
+	struct ptp_clock_event event;
+	unsigned long chan;
+
+	if (priv->plat->int_snapshot_num)
+		int_trig = BIT(ilog2(priv->plat->int_snapshot_num) - 4);
+
+	if (!trig) {
+		aux_dbg[21]++;
+		pr_info_ratelimited("aux: entry with no trigger bit, ts %llu\n", ts);
+		/* Nothing says whose it is: a cross-timestamp's if one waits,
+		 * else the external channel's, as before.
+		 */
+		if (hw->aux_int_wait)
+			trig = int_trig;
+		else
+			trig = FIELD_GET(PTP_ACR_MASK,
+					 readl(priv->ptpaddr + PTP_ACR));
+	}
+
+	if (trig & int_trig) {
+		if (hw->aux_int_wait) {
+			hw->aux_int_ts = ts;
+			hw->aux_int_wait = false;
+			hw->aux_int_done = true;
+			aux_dbg[18]++;
+		} else {
+			aux_dbg[19]++;
+		}
+	}
+
+	ext_trig = trig & ~int_trig;
+	if (!ext_trig || !(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) ||
+	    !priv->ptp_clock)
+		return;
+
+	acr = readl(priv->ptpaddr + PTP_ACR);
+	ext_trig &= FIELD_GET(PTP_ACR_MASK, acr);
+
+	event.type = PTP_CLOCK_EXTTS;
+	event.timestamp = ts;
+	for_each_set_bit(chan, (unsigned long *)&ext_trig, 4) {
+		event.index = chan;
+		ptp_clock_event(priv->ptp_clock, &event);
+		aux_dbg[20]++;
+		pr_info("aux: external %lu ts %llu (ATSSTN 0x%x)\n", chan, ts,
+			trig);
+	}
+}
+
 /* A read of the timestamp status register clears the timestamp interrupt
- * status, so the interrupt handler and the TX path both read it here, with
- * ts_status_lock held. smtg_crosststamp() reads it only while the interrupt is
- * disabled.
+ * status, so the interrupt handler, the TX path and the cross-timestamp all
+ * read it here, with ts_status_lock held.
+ *
+ * EXPERIMENT: every entry of the auxiliary snapshot FIFO is taken off here and
+ * sorted by the trigger that made it (ATSSTN, for the entry at the head of the
+ * FIFO): internal ones to a waiting cross-timestamp, external ones to the
+ * external timestamp events.
  */
 static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 {
 	struct mac_device_info *hw = priv->hw;
 	void __iomem *ioaddr = hw->pcsr;
-	u32 status, num_snapshot, acr, i;
-	struct ptp_clock_event event;
+	u32 status, status2, trig;
 	unsigned long flags;
 	u64 ts;
+	int i;
 
-	status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
+	for (i = 0; i < 32; i++) {
+		status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
 
-	/* A waiting TX timestamp holds the interrupt asserted until it is read:
-	 * read it and keep it for the TX path.
-	 */
-	if (status & XGMAC_TXTSC) {
-		ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) & XGMAC_TXTSSTSLO;
-		ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) * 1000000000ULL;
+		/* A waiting TX timestamp holds the interrupt asserted until it
+		 * is read: read it and keep it for the TX path.
+		 */
+		if (status & XGMAC_TXTSC) {
+			ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) &
+			     XGMAC_TXTSSTSLO;
+			ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) *
+			      1000000000ULL;
 
-		if (kfifo_is_full(&hw->tx_ts))
-			kfifo_skip(&hw->tx_ts);
-		kfifo_put(&hw->tx_ts, ts);
-	}
+			if (kfifo_is_full(&hw->tx_ts))
+				kfifo_skip(&hw->tx_ts);
+			kfifo_put(&hw->tx_ts, ts);
+		}
 
-	/* Without an external timestamp channel, the snapshots in the FIFO
-	 * belong to a cross-timestamp.
-	 */
-	if (!(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) ||
-	    !priv->ptp_clock)
-		return;
+		if (status & XGMAC_TIMESTAMP_ATSSTM)
+			aux_dbg[16]++;
 
-	num_snapshot = FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, status);
-	if (!num_snapshot)
-		return;
+		if (!FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, status))
+			return;
 
-	acr = readl(priv->ptpaddr + PTP_ACR);
-	/* stmmac_enable() sets the flag before it writes the channel to
-	 * PTP_ACR, so it is possible that no channel is selected.
-	 */
-	if (!FIELD_GET(PTP_ACR_MASK, acr))
-		return;
+		/* Only an external channel or a waiting cross-timestamp
+		 * takes entries off the FIFO.
+		 */
+		if (!(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) &&
+		    !hw->aux_int_wait)
+			return;
 
-	event.type = PTP_CLOCK_EXTTS;
-	event.index = ilog2(FIELD_GET(PTP_ACR_MASK, acr));
+		trig = FIELD_GET(XGMAC_TIMESTAMP_ATSSTN_MASK, status);
+		aux_dbg[trig]++;
 
-	for (i = 0; i < num_snapshot; i++) {
+		status2 = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
+		if (FIELD_GET(XGMAC_TIMESTAMP_ATSSTN_MASK, status2) != trig)
+			aux_dbg[17]++;
+		if (status2 & XGMAC_TXTSC) {
+			ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) &
+			     XGMAC_TXTSSTSLO;
+			ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) *
+			      1000000000ULL;
+
+			if (kfifo_is_full(&hw->tx_ts))
+				kfifo_skip(&hw->tx_ts);
+			kfifo_put(&hw->tx_ts, ts);
+		}
+
+		/* Reading the snapshot takes it off the FIFO */
 		read_lock_irqsave(&priv->ptp_lock, flags);
 		stmmac_get_ptptime(priv, priv->ptpaddr, &ts);
 		read_unlock_irqrestore(&priv->ptp_lock, flags);
 
-		event.timestamp = ts;
-		ptp_clock_event(priv->ptp_clock, &event);
+		dwxgmac2_aux_snapshot(priv, trig, ts);
 	}
 }
+
+/* EXPERIMENT: for dwmac-socfpga's cross-timestamp. Take entries off the FIFO;
+ * true, with the time, once the internal snapshot it waits for has come.
+ * With start, clear what is left of an earlier wait and start a new one.
+ */
+bool dwxgmac2_aux_int_snapshot(struct stmmac_priv *priv, bool start, bool stop,
+			       u64 *ts)
+{
+	struct mac_device_info *hw = priv->hw;
+	unsigned long flags;
+	bool done;
+
+	spin_lock_irqsave(&hw->ts_status_lock, flags);
+	if (start) {
+		/* What is in the FIFO now was made before the trigger */
+		hw->aux_int_wait = false;
+		dwxgmac2_timestamp_status(priv);
+		hw->aux_int_done = false;
+		hw->aux_int_wait = true;
+		done = false;
+	} else {
+		dwxgmac2_timestamp_status(priv);
+		done = hw->aux_int_done;
+		*ts = hw->aux_int_ts;
+		if (stop)
+			hw->aux_int_wait = false;
+	}
+	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
+
+	return done;
+}
+EXPORT_SYMBOL_GPL(dwxgmac2_aux_int_snapshot);
 
 void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
 {
