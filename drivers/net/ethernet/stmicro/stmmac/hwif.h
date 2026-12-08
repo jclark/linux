@@ -509,6 +509,8 @@ struct stmmac_hwtimestamp {
 	void (*get_ptptime)(void __iomem *ioaddr, u64 *ptp_time);
 	void (*timestamp_interrupt)(struct stmmac_priv *priv);
 	void (*hwtstamp_correct_latency)(struct stmmac_priv *priv);
+	void (*int_snapshot_start)(struct stmmac_priv *priv);
+	int (*int_snapshot_get)(struct stmmac_priv *priv, u64 *ts);
 };
 
 #define stmmac_config_hw_tstamping(__priv, __args...) \
@@ -529,6 +531,10 @@ struct stmmac_hwtimestamp {
 	stmmac_do_void_callback(__priv, ptp, timestamp_interrupt, __args)
 #define stmmac_hwtstamp_correct_latency(__priv, __args...) \
 	stmmac_do_void_callback(__priv, ptp, hwtstamp_correct_latency, __args)
+#define stmmac_int_snapshot_start(__priv, __args...) \
+	stmmac_do_void_callback(__priv, ptp, int_snapshot_start, __args)
+#define stmmac_int_snapshot_get(__priv, __args...) \
+	stmmac_do_callback(__priv, ptp, int_snapshot_get, __args)
 
 struct stmmac_tx_queue;
 struct stmmac_rx_queue;

@@ -656,6 +656,12 @@ struct mac_device_info {
 	 */
 	spinlock_t ts_status_lock;
 	DECLARE_KFIFO(tx_ts, u64, STMMAC_XGMAC_TX_TS_NUM);
+	/* XGMAC: the internal snapshot a cross-timestamp waits for, also
+	 * protected by ts_status_lock.
+	 */
+	bool int_snapshot_wait;
+	bool int_snapshot_done;
+	u64 int_snapshot;
 };
 
 struct stmmac_rx_routing {
