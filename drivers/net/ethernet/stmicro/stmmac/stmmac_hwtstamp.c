@@ -280,6 +280,8 @@ const struct stmmac_hwtimestamp dwxgmac2_ptp = {
 	.get_ptptime = get_ptptime,
 	.timestamp_interrupt = dwxgmac2_timestamp_interrupt,
 	.hwtstamp_correct_latency = hwtstamp_correct_latency,
+	.int_snapshot_start = dwxgmac2_int_snapshot_start,
+	.int_snapshot_get = dwxgmac2_int_snapshot_get,
 };
 
 const struct stmmac_hwtimestamp dwmac1000_ptp = {
