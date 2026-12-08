@@ -307,6 +307,87 @@ static unsigned int xts_dbg[4];
 static int xts_dbg_n = ARRAY_SIZE(xts_dbg);
 module_param_array(xts_dbg, uint, &xts_dbg_n, 0444);
 
+/* EXPERIMENT self-test: write 1 to
+ * /sys/module/dwmac_altr_socfpga/parameters/xts_selftest, with external
+ * timestamp channel 1 on and a PPS on its input, then make one
+ * PTP_SYS_OFFSET_PRECISE call (testptp -X). Instead of a cross-timestamp, it
+ * keeps every other reader off the auxiliary snapshot FIFO, fires the internal
+ * trigger 12 times 100 ms apart (so a PPS edge lands among them), then reads
+ * the FIFO out entry by entry and logs each entry's status (ATSNS, ATSSTN) and
+ * time, and the PHC time just before each trigger. The call then fails with
+ * -EAGAIN. Per-entry trigger identification shows as one entry with ATSSTN 0x2
+ * at the PPS time, in time order among entries with 0x1.
+ */
+static int xts_selftest;
+module_param(xts_selftest, int, 0644);
+
+#define XTS_SELFTEST_TRIGGERS	12
+
+static int smtg_selftest(struct stmmac_priv *priv, u32 int_bit)
+{
+	u64 trig_time[XTS_SELFTEST_TRIGGERS], ts;
+	struct mac_device_info *hw = priv->hw;
+	void __iomem *ptpaddr = priv->ptpaddr;
+	void __iomem *ioaddr = hw->pcsr;
+	u32 status, gpio_value, acr_value;
+	unsigned long flags;
+	int i, ret;
+
+	if (!(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN)) {
+		pr_info("xts selftest: needs an external channel on\n");
+		return -EINVAL;
+	}
+
+	stmmac_mac_irq_modify(priv, XGMAC_TSIE, 0);
+	spin_lock_irqsave(&hw->ts_status_lock, flags);
+	hw->aux_hold = true;
+	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
+
+	acr_value = readl(ptpaddr + PTP_ACR) | int_bit | PTP_ACR_ATSFC;
+	writel(acr_value, ptpaddr + PTP_ACR);
+	ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
+				 !(acr_value & PTP_ACR_ATSFC), 10, 10000);
+	if (ret)
+		goto out;
+	pr_info("xts selftest: PTP_ACR 0x%08x\n", readl(ptpaddr + PTP_ACR));
+
+	for (i = 0; i < XTS_SELFTEST_TRIGGERS; i++) {
+		read_lock_irqsave(&priv->ptp_lock, flags);
+		stmmac_get_systime(priv, ptpaddr, &trig_time[i], NULL);
+		read_unlock_irqrestore(&priv->ptp_lock, flags);
+		gpio_value = readl(ioaddr + XGMAC_GPIO_STATUS);
+		writel(gpio_value & ~XGMAC_GPIO_GPO0, ioaddr + XGMAC_GPIO_STATUS);
+		writel(gpio_value | XGMAC_GPIO_GPO0, ioaddr + XGMAC_GPIO_STATUS);
+		msleep(100);
+	}
+
+	for (i = 0; i < XTS_SELFTEST_TRIGGERS; i++)
+		pr_info("xts selftest: trigger %d at %llu\n", i, trig_time[i]);
+
+	for (i = 0; i < 20; i++) {
+		status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
+		if (!FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, status))
+			break;
+		read_lock_irqsave(&priv->ptp_lock, flags);
+		stmmac_get_ptptime(priv, ptpaddr, &ts);
+		read_unlock_irqrestore(&priv->ptp_lock, flags);
+		pr_info("xts selftest: entry %d status 0x%08x ATSNS %lu ATSSTN 0x%lx ATSSTM %d ts %llu\n",
+			i, status, FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, status),
+			FIELD_GET(XGMAC_TIMESTAMP_ATSSTN_MASK, status),
+			!!(status & XGMAC_TIMESTAMP_ATSSTM), ts);
+	}
+	status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
+	pr_info("xts selftest: done, %d entries, status after 0x%08x\n", i,
+		status);
+	ret = -EAGAIN;
+out:
+	spin_lock_irqsave(&hw->ts_status_lock, flags);
+	hw->aux_hold = false;
+	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
+	stmmac_mac_irq_modify(priv, 0, XGMAC_TSIE);
+	return ret;
+}
+
 static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 			    void *ctx)
 {
@@ -342,6 +423,11 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	 * is not switched in the middle.
 	 */
 	mutex_lock(&priv->aux_ts_lock);
+	if (xts_selftest) {
+		xts_selftest = 0;
+		ret = smtg_selftest(priv, int_bit);
+		goto out;
+	}
 	xts_dbg[0]++;
 
 	/* EXPERIMENT: with an external timestamp channel on, add the internal

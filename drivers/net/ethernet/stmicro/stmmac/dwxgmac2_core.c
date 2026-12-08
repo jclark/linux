@@ -1229,6 +1229,9 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 	u64 ts;
 	int i;
 
+	if (hw->aux_hold)
+		return;
+
 	for (i = 0; i < 32; i++) {
 		status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
 

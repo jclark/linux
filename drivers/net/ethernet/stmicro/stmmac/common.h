@@ -661,6 +661,7 @@ struct mac_device_info {
 	 * auxiliary snapshot FIFO by whichever reader finds it. Protected by
 	 * ts_status_lock.
 	 */
+	bool aux_hold;		/* EXPERIMENT: self-test reads the FIFO itself */
 	bool aux_int_wait;
 	bool aux_int_done;
 	u64 aux_int_ts;
