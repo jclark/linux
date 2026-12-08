@@ -1151,6 +1151,13 @@ re_enable:
  * field, one bit per trigger input: the internal trigger's snapshot goes to a
  * waiting cross-timestamp, the others are external timestamp events.
  */
+/* TEST ONLY: /sys/module/stmmac/parameters/aux_dbg: [0..15] entries by ATSSTN,
+ * [16] internal entries with no cross-timestamp waiting.
+ */
+static unsigned int aux_dbg[17];
+static int aux_dbg_n = ARRAY_SIZE(aux_dbg);
+module_param_array(aux_dbg, uint, &aux_dbg_n, 0444);
+
 static void dwxgmac2_aux_snapshot(struct stmmac_priv *priv, u32 trig, u64 ts)
 {
 	u32 int_trig = FIELD_GET(PTP_ACR_MASK, priv->plat->int_snapshot_num);
@@ -1159,6 +1166,9 @@ static void dwxgmac2_aux_snapshot(struct stmmac_priv *priv, u32 trig, u64 ts)
 	unsigned int chan;
 	unsigned long ext;
 
+	aux_dbg[trig & 15]++;
+	if ((trig & int_trig) && !hw->int_snapshot_wait)
+		aux_dbg[16]++;
 	if ((trig & int_trig) && hw->int_snapshot_wait) {
 		hw->int_snapshot = ts;
 		hw->int_snapshot_wait = false;

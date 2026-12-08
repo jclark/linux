@@ -299,9 +299,20 @@ static void get_smtgtime(struct mii_bus *mii, int smtg_addr, u64 *smtg_time)
 	*smtg_time = ns;
 }
 
+/* TEST ONLY: /sys/module/dwmac_altr_socfpga/parameters/xts_dbg: [0] calls,
+ * [1] with an external channel on, [2] errors, [3] snapshot outside the PHC
+ * times read before the trigger and after the snapshot.
+ */
+static unsigned int xts_dbg[4];
+static int xts_dbg_n = ARRAY_SIZE(xts_dbg);
+module_param_array(xts_dbg, uint, &xts_dbg_n, 0444);
+
 static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 			    void *ctx)
 {
+	u64 dbg_before, dbg_after;
+	unsigned long dbg_flags;
+
 	struct stmmac_priv *priv = (struct stmmac_priv *)ctx;
 	u32 int_snapshot = priv->plat->int_snapshot_num;
 	void __iomem *ptpaddr = priv->ptpaddr;
@@ -315,6 +326,9 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 		return -EINVAL;
 
 	mutex_lock(&priv->aux_ts_lock);
+	xts_dbg[0]++;
+	if (priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN)
+		xts_dbg[1]++;
 
 	/* Enable the internal snapshot trigger. An external timestamp channel
 	 * may be enabled too: its snapshots share the FIFO, and the snapshot
@@ -339,6 +353,9 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	}
 
 	stmmac_int_snapshot_start(priv, priv);
+	read_lock_irqsave(&priv->ptp_lock, dbg_flags);
+	stmmac_get_systime(priv, ptpaddr, &dbg_before, NULL);
+	read_unlock_irqrestore(&priv->ptp_lock, dbg_flags);
 
 	/* Trigger Internal snapshot signal. Create a rising edge by just toggle
 	 * the GPO0 to low and back to high.
@@ -356,6 +373,15 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 		goto out;
 	}
 
+	read_lock_irqsave(&priv->ptp_lock, dbg_flags);
+	stmmac_get_systime(priv, ptpaddr, &dbg_after, NULL);
+	read_unlock_irqrestore(&priv->ptp_lock, dbg_flags);
+	if (ptp_time < dbg_before || ptp_time > dbg_after) {
+		xts_dbg[3]++;
+		pr_info_ratelimited("xts: snapshot %llu outside %llu..%llu\n",
+				    ptp_time, dbg_before, dbg_after);
+	}
+
 	*device = ns_to_ktime(ptp_time);
 	*system = (struct system_counterval_t) {
 		.cycles = 0,
@@ -367,6 +393,8 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	system->cycles = smtg_time;
 
 out:
+	if (ret)
+		xts_dbg[2]++;
 	/* Disarm the internal snapshot trigger, so the PTP_ACR mask does
 	 * not stay armed behind the software state.
 	 */
