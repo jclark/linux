@@ -314,6 +314,10 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	if (!FIELD_GET(PTP_ACR_MASK, int_snapshot))
 		return -EINVAL;
 
+	/* Hold the lock until the SMTG hub has been read: the next trigger
+	 * replaces what the hub captured. The lock also keeps an external
+	 * timestamp channel from being switched meanwhile.
+	 */
 	mutex_lock(&priv->aux_ts_lock);
 
 	/* Enable the internal snapshot trigger. An external timestamp channel
