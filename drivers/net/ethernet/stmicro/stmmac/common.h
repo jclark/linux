@@ -662,8 +662,8 @@ struct mac_device_info {
 	 */
 	spinlock_t irq_ctrl_lock;
 
-	/* XGMAC: serialises the interrupt handler's and the TX path's reads of
-	 * the timestamp status register, and protects tx_ts.
+	/* XGMAC: serialises the reads of the timestamp status register, and
+	 * protects tx_ts.
 	 */
 	spinlock_t ts_status_lock;
 	DECLARE_KFIFO(tx_ts, u64, STMMAC_XGMAC_TX_TS_NUM);

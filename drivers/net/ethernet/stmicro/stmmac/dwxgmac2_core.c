@@ -1204,10 +1204,8 @@ static void dwxgmac2_aux_snapshot(struct stmmac_priv *priv, u32 trig, u64 ts)
 	}
 }
 
-/* The interrupt handler and the TX path read the timestamp status register
- * here, with ts_status_lock held. smtg_crosststamp() polls the register
- * without the lock, but only while no external timestamp channel is on, when
- * this function does not read the snapshots.
+/* The interrupt handler, the TX path and the cross-timestamp all read the
+ * timestamp status register here, with ts_status_lock held.
  *
  * The auxiliary snapshot FIFO is shared by all the trigger inputs. The status
  * register's ATSSTN field says which trigger made the snapshot at the head of
