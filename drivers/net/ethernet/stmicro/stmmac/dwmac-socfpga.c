@@ -354,13 +354,9 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
 				 !(acr_value & PTP_ACR_ATSFC), 10, 10000);
 	if (ret) {
-		acr_value = readl(ptpaddr + PTP_ACR);
-		acr_value &= ~PTP_ACR_MASK;
-		writel(acr_value, ptpaddr + PTP_ACR);
-		mutex_unlock(&priv->aux_ts_lock);
 		netdev_err(priv->dev, "%s: Failed to clear snapshot FIFO\n",
 			   __func__);
-		return ret;
+		goto disarm;
 	}
 
 	/* Trigger Internal snapshot signal. Create a rising edge by just toggle
@@ -379,13 +375,9 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 				 FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, v),
 				 100, 10000);
 	if (ret) {
-		acr_value = readl(ptpaddr + PTP_ACR);
-		acr_value &= ~PTP_ACR_MASK;
-		writel(acr_value, ptpaddr + PTP_ACR);
-		mutex_unlock(&priv->aux_ts_lock);
 		netdev_err(priv->dev, "%s: Wait for time sync operation timeout\n",
 			   __func__);
-		return ret;
+		goto disarm;
 	}
 
 	*system = (struct system_counterval_t) {
@@ -404,6 +396,7 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 		read_unlock_irqrestore(&priv->ptp_lock, flags);
 	}
 
+disarm:
 	/* Disarm the internal snapshot trigger, so the PTP_ACR mask does
 	 * not stay armed behind the software state.
 	 */
@@ -411,12 +404,14 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	acr_value &= ~PTP_ACR_MASK;
 	writel(acr_value, ptpaddr + PTP_ACR);
 
-	get_smtgtime(priv->mii, SMTG_MDIO_ADDR, &smtg_time);
-	system->cycles = smtg_time;
+	if (!ret) {
+		get_smtgtime(priv->mii, SMTG_MDIO_ADDR, &smtg_time);
+		system->cycles = smtg_time;
+	}
 
 	mutex_unlock(&priv->aux_ts_lock);
 
-	return 0;
+	return ret;
 }
 
 static int socfpga_gen5_set_phy_mode(struct socfpga_dwmac *dwmac,
