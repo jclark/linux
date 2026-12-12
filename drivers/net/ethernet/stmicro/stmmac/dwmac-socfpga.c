@@ -30,7 +30,6 @@
 #define SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK 0x00000100
 #define SYSMGR_GEN10_EMAC_GLOBAL_REG	0x00000040
 #define SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL	0x00000001
-#define SYSMGR_AGILEX5_TSN_PPSTRIG_SEL BIT(4)
 
 #define SYSMGR_FPGAGRP_MODULE_REG  0x00000028
 #define SYSMGR_FPGAGRP_MODULE_EMAC 0x00000004
@@ -59,8 +58,6 @@ struct socfpga_dwmac_ops {
 	int (*set_phy_mode)(struct socfpga_dwmac *dwmac_priv,
 			    struct device *dev);
 	void (*setup_plat_dat)(struct socfpga_dwmac *dwmac_priv);
-	/* The control register has the ppstrig_sel bit */
-	bool has_ppstrig_sel;
 };
 
 struct socfpga_dwmac {
@@ -74,7 +71,6 @@ struct socfpga_dwmac {
 	void __iomem *tse_pcs_base;
 	void __iomem *sgmii_adapter_base;
 	bool f2h_ptp_ref_clk;
-	bool f2h_ptp_aux_trig;
 	const struct socfpga_dwmac_ops *ops;
 };
 
@@ -160,8 +156,6 @@ static int socfpga_dwmac_parse_data(struct socfpga_dwmac *dwmac, struct device *
 	}
 
 	dwmac->f2h_ptp_ref_clk = of_property_read_bool(np, "altr,f2h_ptp_ref_clk");
-	dwmac->f2h_ptp_aux_trig =
-		of_property_read_bool(np, "altr,f2h-ptp-aux-trig");
 
 	np_splitter = of_parse_phandle(np, "altr,emac-splitter", 0);
 	if (np_splitter) {
@@ -536,16 +530,6 @@ static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 			     module);
 	}
 
-	/* Take the trigger of auxiliary snapshot 1 from the FPGA fabric, or
-	 * from the HPS I/O pin multiplexer
-	 */
-	if (dwmac->ops->has_ppstrig_sel) {
-		if (dwmac->f2h_ptp_aux_trig)
-			ctrl |= SYSMGR_AGILEX5_TSN_PPSTRIG_SEL;
-		else
-			ctrl &= ~SYSMGR_AGILEX5_TSN_PPSTRIG_SEL;
-	}
-
 	regmap_write(sys_mgr_base_addr, reg_offset, ctrl);
 
 	/* Deassert reset for the phy configuration to be sampled by
@@ -739,7 +723,6 @@ static const struct socfpga_dwmac_ops socfpga_gen10_ops = {
 static const struct socfpga_dwmac_ops socfpga_agilex5_ops = {
 	.set_phy_mode = socfpga_gen10_set_phy_mode,
 	.setup_plat_dat = socfpga_agilex5_setup_plat_dat,
-	.has_ppstrig_sel = true,
 };
 
 static const struct of_device_id socfpga_dwmac_match[] = {
