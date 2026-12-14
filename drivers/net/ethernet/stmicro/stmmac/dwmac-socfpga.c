@@ -59,8 +59,6 @@ struct socfpga_dwmac_ops {
 	int (*set_phy_mode)(struct socfpga_dwmac *dwmac_priv,
 			    struct device *dev);
 	void (*setup_plat_dat)(struct socfpga_dwmac *dwmac_priv);
-	/* The control register has the ppstrig_sel bit */
-	bool has_ppstrig_sel;
 };
 
 struct socfpga_dwmac {
@@ -75,12 +73,13 @@ struct socfpga_dwmac {
 	void __iomem *sgmii_adapter_base;
 	bool f2h_ptp_ref_clk;
 	bool f2h_ptp_aux_trig;
+	phy_interface_t mac_interface;
 	const struct socfpga_dwmac_ops *ops;
 };
 
-static phy_interface_t socfpga_get_plat_phymode(struct socfpga_dwmac *dwmac)
+static phy_interface_t socfpga_get_mac_interface(struct socfpga_dwmac *dwmac)
 {
-	return dwmac->plat_dat->phy_interface;
+	return dwmac->mac_interface;
 }
 
 static void socfpga_sgmii_config(struct socfpga_dwmac *dwmac, bool enable)
@@ -96,7 +95,7 @@ static void socfpga_dwmac_fix_mac_speed(void *bsp_priv,
 {
 	struct socfpga_dwmac *dwmac = (struct socfpga_dwmac *)bsp_priv;
 	void __iomem *sgmii_adapter_base = dwmac->sgmii_adapter_base;
-	phy_interface_t phymode = socfpga_get_plat_phymode(dwmac);
+	phy_interface_t phymode = socfpga_get_mac_interface(dwmac);
 	void __iomem *splitter_base = dwmac->splitter_base;
 	u32 val;
 
@@ -387,7 +386,7 @@ static int socfpga_gen5_set_phy_mode(struct socfpga_dwmac *dwmac,
 				     struct device *dev)
 {
 	struct regmap *sys_mgr_base_addr = dwmac->sys_mgr_base_addr;
-	phy_interface_t phymode = socfpga_get_plat_phymode(dwmac);
+	phy_interface_t phymode = socfpga_get_mac_interface(dwmac);
 	u32 reg_offset = dwmac->reg_offset;
 	u32 reg_shift = dwmac->reg_shift;
 	u32 ctrl, val, module;
@@ -397,9 +396,9 @@ static int socfpga_gen5_set_phy_mode(struct socfpga_dwmac *dwmac,
 		return -EINVAL;
 	}
 
-	/* Overwrite val to GMII if splitter core is enabled. The phymode here
-	 * is the actual phy mode on phy hardware, but phy interface from
-	 * EMAC core is GMII.
+	/* Overwrite val to GMII if splitter core is enabled. The splitter
+	 * converts the GMII interface of the EMAC core to the mode given by
+	 * phy-mode.
 	 */
 	if (dwmac->splitter_base)
 		val = SYSMGR_EMACGRP_CTRL_PHYSEL_ENUM_GMII_MII;
@@ -442,68 +441,22 @@ static int socfpga_gen5_set_phy_mode(struct socfpga_dwmac *dwmac,
 	return 0;
 }
 
-/* On Arria 10 and later the source of the PTP reference clock is selected by
- * a single bit, ptp_clk_sel in the System Manager's emac_global register,
- * shared by all three EMACs. It is meant to be set before the EMACs leave
- * reset. This EMAC is in reset here, but another one may already be running,
- * and setting the bit switches that one's clock too; so the property belongs
- * on every enabled EMAC, or the boot firmware sets the bit. Never clear it:
- * the boot firmware or another EMAC with the property may have set it.
- * Without the property, only warn if it is set.
- *
- * The boot firmware may refuse access to the register (on SoCs where the
- * System Manager is reached through the secure monitor). Then the EMAC still
- * works, with its PTP clock from the Clock Manager, so only report it.
- */
-static void socfpga_gen10_set_ptp_clk_sel(struct socfpga_dwmac *dwmac,
-					  struct device *dev)
-{
-	struct regmap *sys_mgr_base_addr = dwmac->sys_mgr_base_addr;
-	u32 global;
-	int ret;
-
-	ret = regmap_read(sys_mgr_base_addr, SYSMGR_GEN10_EMAC_GLOBAL_REG,
-			  &global);
-	if (ret) {
-		if (dwmac->f2h_ptp_ref_clk)
-			dev_err(dev, "cannot read the PTP clock select (%d), so cannot select the FPGA clock\n",
-				ret);
-		return;
-	}
-
-	if (!dwmac->f2h_ptp_ref_clk) {
-		if (global & SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL)
-			dev_warn(dev, "PTP reference clock is from the FPGA, but altr,f2h_ptp_ref_clk is not set\n");
-		return;
-	}
-
-	if (global & SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL)
-		return;
-
-	ret = regmap_write(sys_mgr_base_addr, SYSMGR_GEN10_EMAC_GLOBAL_REG,
-			   global | SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL);
-	if (ret)
-		dev_err(dev, "cannot set the PTP clock select (%d), so cannot select the FPGA clock\n",
-			ret);
-	else
-		dev_info(dev, "PTP reference clock of all EMACs now from the FPGA\n");
-}
-
 static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 				      struct device *dev)
 {
 	struct regmap *sys_mgr_base_addr = dwmac->sys_mgr_base_addr;
-	phy_interface_t phymode = socfpga_get_plat_phymode(dwmac);
+	phy_interface_t phymode = socfpga_get_mac_interface(dwmac);
 	u32 reg_offset = dwmac->reg_offset;
 	u32 reg_shift = dwmac->reg_shift;
 	u32 ctrl, val, module;
+	bool fpga_intf;
 
 	if (socfpga_set_phy_mode_common(phymode, &val))
 		return -EINVAL;
 
-	/* Overwrite val to GMII if splitter core is enabled. The phymode here
-	 * is the actual phy mode on phy hardware, but phy interface from
-	 * EMAC core is GMII.
+	/* Overwrite val to GMII if splitter core is enabled. The splitter
+	 * converts the GMII interface of the EMAC core to the mode given by
+	 * phy-mode.
 	 */
 	if (dwmac->splitter_base)
 		val = SYSMGR_EMACGRP_CTRL_PHYSEL_ENUM_GMII_MII;
@@ -512,7 +465,10 @@ static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 	reset_control_assert(dwmac->stmmac_ocp_rst);
 	reset_control_assert(dwmac->stmmac_rst);
 
-	socfpga_gen10_set_ptp_clk_sel(dwmac, dev);
+	if (dwmac->f2h_ptp_ref_clk &&
+	    regmap_set_bits(sys_mgr_base_addr, SYSMGR_GEN10_EMAC_GLOBAL_REG,
+			    SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL))
+		dev_err(dev, "cannot select the FPGA PTP reference clock\n");
 
 	regmap_read(sys_mgr_base_addr, reg_offset, &ctrl);
 	ctrl &= ~(SYSMGR_EMACGRP_CTRL_PHYSEL_MASK);
@@ -520,30 +476,20 @@ static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 
 	if (phymode == PHY_INTERFACE_MODE_MII ||
 	    phymode == PHY_INTERFACE_MODE_GMII ||
-	    phymode == PHY_INTERFACE_MODE_SGMII)
-		ctrl |= SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
-	else
-		ctrl &= ~SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
-
-	if (dwmac->f2h_ptp_ref_clk ||
-	    phymode == PHY_INTERFACE_MODE_MII ||
-	    phymode == PHY_INTERFACE_MODE_GMII ||
 	    phymode == PHY_INTERFACE_MODE_SGMII) {
+		ctrl |= SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
+		fpga_intf = true;
+	} else {
+		ctrl &= ~SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
+		fpga_intf = dwmac->f2h_ptp_ref_clk;
+	}
+
+	if (fpga_intf) {
 		regmap_read(sys_mgr_base_addr, SYSMGR_FPGAINTF_EMAC_REG,
 			    &module);
 		module |= (SYSMGR_FPGAINTF_EMAC_BIT << reg_shift);
 		regmap_write(sys_mgr_base_addr, SYSMGR_FPGAINTF_EMAC_REG,
 			     module);
-	}
-
-	/* Take the trigger of auxiliary snapshot 1 from the FPGA fabric, or
-	 * from the HPS I/O pin multiplexer
-	 */
-	if (dwmac->ops->has_ppstrig_sel) {
-		if (dwmac->f2h_ptp_aux_trig)
-			ctrl |= SYSMGR_AGILEX5_TSN_PPSTRIG_SEL;
-		else
-			ctrl &= ~SYSMGR_AGILEX5_TSN_PPSTRIG_SEL;
 	}
 
 	regmap_write(sys_mgr_base_addr, reg_offset, ctrl);
@@ -556,6 +502,21 @@ static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 	if (phymode == PHY_INTERFACE_MODE_SGMII)
 		socfpga_sgmii_config(dwmac, true);
 	return 0;
+}
+
+static int socfpga_agilex5_set_phy_mode(struct socfpga_dwmac *dwmac,
+					struct device *dev)
+{
+	/* Take the trigger of auxiliary snapshot 1 from the FPGA fabric, or
+	 * from the HPS I/O pin multiplexer. This must be set before the EMAC
+	 * leaves reset, which socfpga_gen10_set_phy_mode() does last.
+	 */
+	regmap_update_bits(dwmac->sys_mgr_base_addr, dwmac->reg_offset,
+			   SYSMGR_AGILEX5_TSN_PPSTRIG_SEL,
+			   dwmac->f2h_ptp_aux_trig ?
+			   SYSMGR_AGILEX5_TSN_PPSTRIG_SEL : 0);
+
+	return socfpga_gen10_set_phy_mode(dwmac, dev);
 }
 
 static int socfpga_dwmac_pcs_init(struct stmmac_priv *priv)
@@ -721,6 +682,8 @@ static int socfpga_dwmac_probe(struct platform_device *pdev)
 	plat_dat->pcs_exit = socfpga_dwmac_pcs_exit;
 	plat_dat->select_pcs = socfpga_dwmac_select_pcs;
 
+	dwmac->mac_interface = plat_dat->phy_interface;
+
 	ops->setup_plat_dat(dwmac);
 
 	return devm_stmmac_pltfr_probe(pdev, plat_dat, &stmmac_res);
@@ -737,15 +700,38 @@ static const struct socfpga_dwmac_ops socfpga_gen10_ops = {
 };
 
 static const struct socfpga_dwmac_ops socfpga_agilex5_ops = {
-	.set_phy_mode = socfpga_gen10_set_phy_mode,
+	.set_phy_mode = socfpga_agilex5_set_phy_mode,
 	.setup_plat_dat = socfpga_agilex5_setup_plat_dat,
-	.has_ppstrig_sel = true,
+};
+
+static void socfpga_agilex5_tsn_gmac_setup_plat_dat(struct socfpga_dwmac *dwmac)
+{
+	struct plat_stmmacenet_data *plat_dat = dwmac->plat_dat;
+
+	socfpga_agilex5_setup_plat_dat(dwmac);
+
+	/* The FPGA GMII-to-RGMII converter is only in the RGMII path. It
+	 * presents GMII to the MAC and adds both RGMII delays, so only
+	 * phy-mode "rgmii-id" describes the board correctly.
+	 */
+	if (!phy_interface_mode_is_rgmii(plat_dat->phy_interface))
+		return;
+
+	dwmac->mac_interface = PHY_INTERFACE_MODE_GMII;
+	plat_dat->has_internal_tx_delay = true;
+	plat_dat->has_internal_rx_delay = true;
+}
+
+static const struct socfpga_dwmac_ops socfpga_agilex5_tsn_gmac_ops = {
+	.set_phy_mode = socfpga_agilex5_set_phy_mode,
+	.setup_plat_dat = socfpga_agilex5_tsn_gmac_setup_plat_dat,
 };
 
 static const struct of_device_id socfpga_dwmac_match[] = {
 	{ .compatible = "altr,socfpga-stmmac", .data = &socfpga_gen5_ops },
 	{ .compatible = "altr,socfpga-stmmac-a10-s10", .data = &socfpga_gen10_ops },
 	{ .compatible = "altr,socfpga-stmmac-agilex5", .data = &socfpga_agilex5_ops },
+	{ .compatible = "altr,socfpga-stmmac-agilex5-tsn", .data = &socfpga_agilex5_tsn_gmac_ops },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, socfpga_dwmac_match);
