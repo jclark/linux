@@ -74,14 +74,12 @@ static int stmmac_adjust_time(struct ptp_clock_info *ptp, s64 delta)
 	if (priv->est && priv->est->enable)
 		stmmac_est_configure(priv, priv, priv->est,
 				     priv->plat->clk_ptp_rate, false);
-	mutex_unlock(&priv->est_lock);
 
 	write_lock_irqsave(&priv->ptp_lock, flags);
 	stmmac_adjust_systime(priv, priv->ptpaddr, sec, nsec, neg_adj, xmac);
 	write_unlock_irqrestore(&priv->ptp_lock, flags);
 
 	/* Calculate new basetime and re-configured EST after PTP time adjust. */
-	mutex_lock(&priv->est_lock);
 	if (priv->est && priv->est->enable)
 		__stmmac_setup_est(priv);
 	mutex_unlock(&priv->est_lock);
@@ -209,14 +207,6 @@ static int stmmac_enable(struct ptp_clock_info *ptp,
 	}
 	case PTP_CLK_REQ_EXTTS: {
 		u8 channel;
-
-		/* On XGMAC the internal trigger's snapshots all go to the
-		 * cross-timestamp, so its input cannot be an external channel.
-		 */
-		if (on && priv->plat->core_type == DWMAC_CORE_XGMAC &&
-		    (priv->plat->int_snapshot_num &
-		     PTP_ACR_ATSEN(rq->extts.index)))
-			return -EBUSY;
 
 		mutex_lock(&priv->aux_ts_lock);
 		acr_value = readl(ptpaddr + PTP_ACR);

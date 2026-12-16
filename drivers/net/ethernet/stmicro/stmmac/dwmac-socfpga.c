@@ -27,9 +27,7 @@
 #define SYSMGR_EMACGRP_CTRL_PHYSEL_WIDTH 2
 #define SYSMGR_EMACGRP_CTRL_PHYSEL_MASK 0x00000003
 #define SYSMGR_EMACGRP_CTRL_PTP_REF_CLK_MASK 0x00000010
-#define SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK 0x00000100
-#define SYSMGR_GEN10_EMAC_GLOBAL_REG	0x00000040
-#define SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL	0x00000001
+#define SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_CLK_MASK 0x00000100
 #define SYSMGR_AGILEX5_TSN_PPSTRIG_SEL BIT(4)
 
 #define SYSMGR_FPGAGRP_MODULE_REG  0x00000028
@@ -302,46 +300,61 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 			    void *ctx)
 {
 	struct stmmac_priv *priv = (struct stmmac_priv *)ctx;
-	u32 int_snapshot = priv->plat->int_snapshot_num;
+	u32 num_snapshot, gpio_value, acr_value;
 	void __iomem *ptpaddr = priv->ptpaddr;
 	void __iomem *ioaddr = priv->hw->pcsr;
-	u32 gpio_value, acr_value;
+	unsigned long flags;
 	u64 smtg_time = 0;
 	u64 ptp_time = 0;
-	int ret;
+	int i, ret;
+	u32 v;
 
-	if (!FIELD_GET(PTP_ACR_MASK, int_snapshot))
-		return -EINVAL;
-
-	/* Hold the lock until the SMTG hub has been read: the next trigger
-	 * replaces what the hub captured. The lock also keeps an external
-	 * timestamp channel from being switched meanwhile.
-	 */
 	mutex_lock(&priv->aux_ts_lock);
-
-	/* Enable the internal snapshot trigger. An external timestamp channel
-	 * may be enabled too: its snapshots share the FIFO, and the snapshot
-	 * reader tells them apart. Without one, start with an empty FIFO.
+	/* Both internal crosstimestamping and external triggered event
+	 * timestamping cannot be run concurrently: the PTP_ACR mask
+	 * programming below would disarm an external channel.
 	 */
-	acr_value = readl(ptpaddr + PTP_ACR);
 	if (priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) {
-		acr_value &= ~PTP_ACR_ATSFC;
-		writel(acr_value | int_snapshot, ptpaddr + PTP_ACR);
-	} else {
-		acr_value &= ~PTP_ACR_MASK;
-		writel(acr_value | int_snapshot | PTP_ACR_ATSFC,
-		       ptpaddr + PTP_ACR);
-		ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
-					 !(acr_value & PTP_ACR_ATSFC), 10,
-					 10000);
-		if (ret) {
-			netdev_err(priv->dev, "%s: Failed to clear snapshot FIFO\n",
-				   __func__);
-			goto out;
-		}
+		mutex_unlock(&priv->aux_ts_lock);
+		return -EBUSY;
 	}
+	/* Enable Internal snapshot trigger */
+	acr_value = readl(ptpaddr + PTP_ACR);
+	acr_value &= ~PTP_ACR_MASK;
+	switch (priv->plat->int_snapshot_num) {
+	case AUX_SNAPSHOT0:
+		acr_value |= PTP_ACR_ATSEN0;
+		break;
+	case AUX_SNAPSHOT1:
+		acr_value |= PTP_ACR_ATSEN1;
+		break;
+	case AUX_SNAPSHOT2:
+		acr_value |= PTP_ACR_ATSEN2;
+		break;
+	case AUX_SNAPSHOT3:
+		acr_value |= PTP_ACR_ATSEN3;
+		break;
+	default:
+		mutex_unlock(&priv->aux_ts_lock);
+		return -EINVAL;
+	}
+	writel(acr_value, ptpaddr + PTP_ACR);
 
-	stmmac_int_snapshot_start(priv, priv);
+	/* Clear FIFO */
+	acr_value = readl(ptpaddr + PTP_ACR);
+	acr_value |= PTP_ACR_ATSFC;
+	writel(acr_value, ptpaddr + PTP_ACR);
+
+	/* Wait for the FIFO clear, so the poll only sees snapshots from
+	 * this trigger.
+	 */
+	ret = readl_poll_timeout(ptpaddr + PTP_ACR, acr_value,
+				 !(acr_value & PTP_ACR_ATSFC), 10, 10000);
+	if (ret) {
+		netdev_err(priv->dev, "%s: Failed to clear snapshot FIFO\n",
+			   __func__);
+		goto disarm;
+	}
 
 	/* Trigger Internal snapshot signal. Create a rising edge by just toggle
 	 * the GPO0 to low and back to high.
@@ -352,30 +365,46 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	gpio_value |= XGMAC_GPIO_GPO0;
 	writel(gpio_value, ioaddr + XGMAC_GPIO_STATUS);
 
-	ret = stmmac_int_snapshot_get(priv, priv, &ptp_time);
+	/* Poll ATSNS instead of the transient TSIS: the ATSNS count is
+	 * the FIFO level and is not cleared by reading the register.
+	 */
+	ret = readl_poll_timeout(ioaddr + XGMAC_TIMESTAMP_STATUS, v,
+				 FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, v),
+				 100, 10000);
 	if (ret) {
 		netdev_err(priv->dev, "%s: Wait for time sync operation timeout\n",
 			   __func__);
-		goto out;
+		goto disarm;
 	}
 
-	*device = ns_to_ktime(ptp_time);
 	*system = (struct system_counterval_t) {
 		.cycles = 0,
 		.cs_id = CSID_ARM_ARCH_COUNTER,
 		.use_nsecs = false,
 	};
 
-	get_smtgtime(priv->mii, SMTG_MDIO_ADDR, &smtg_time);
-	system->cycles = smtg_time;
+	num_snapshot = FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, v);
 
-out:
+	/* Repeat until the timestamps are from the FIFO last segment */
+	for (i = 0; i < num_snapshot; i++) {
+		read_lock_irqsave(&priv->ptp_lock, flags);
+		stmmac_get_ptptime(priv, ptpaddr, &ptp_time);
+		*device = ns_to_ktime(ptp_time);
+		read_unlock_irqrestore(&priv->ptp_lock, flags);
+	}
+
+disarm:
 	/* Disarm the internal snapshot trigger, so the PTP_ACR mask does
 	 * not stay armed behind the software state.
 	 */
 	acr_value = readl(ptpaddr + PTP_ACR);
-	acr_value &= ~(int_snapshot | PTP_ACR_ATSFC);
+	acr_value &= ~PTP_ACR_MASK;
 	writel(acr_value, ptpaddr + PTP_ACR);
+
+	if (!ret) {
+		get_smtgtime(priv->mii, SMTG_MDIO_ADDR, &smtg_time);
+		system->cycles = smtg_time;
+	}
 
 	mutex_unlock(&priv->aux_ts_lock);
 
@@ -449,7 +478,6 @@ static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 	u32 reg_offset = dwmac->reg_offset;
 	u32 reg_shift = dwmac->reg_shift;
 	u32 ctrl, val, module;
-	bool fpga_intf;
 
 	if (socfpga_set_phy_mode_common(phymode, &val))
 		return -EINVAL;
@@ -465,31 +493,22 @@ static int socfpga_gen10_set_phy_mode(struct socfpga_dwmac *dwmac,
 	reset_control_assert(dwmac->stmmac_ocp_rst);
 	reset_control_assert(dwmac->stmmac_rst);
 
-	if (dwmac->f2h_ptp_ref_clk &&
-	    regmap_set_bits(sys_mgr_base_addr, SYSMGR_GEN10_EMAC_GLOBAL_REG,
-			    SYSMGR_GEN10_EMAC_GLOBAL_PTP_CLK_SEL))
-		dev_err(dev, "cannot select the FPGA PTP reference clock\n");
-
 	regmap_read(sys_mgr_base_addr, reg_offset, &ctrl);
 	ctrl &= ~(SYSMGR_EMACGRP_CTRL_PHYSEL_MASK);
 	ctrl |= val;
 
-	if (phymode == PHY_INTERFACE_MODE_MII ||
+	if (dwmac->f2h_ptp_ref_clk ||
+	    phymode == PHY_INTERFACE_MODE_MII ||
 	    phymode == PHY_INTERFACE_MODE_GMII ||
 	    phymode == PHY_INTERFACE_MODE_SGMII) {
-		ctrl |= SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
-		fpga_intf = true;
-	} else {
-		ctrl &= ~SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_SEL_MASK;
-		fpga_intf = dwmac->f2h_ptp_ref_clk;
-	}
-
-	if (fpga_intf) {
+		ctrl |= SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_CLK_MASK;
 		regmap_read(sys_mgr_base_addr, SYSMGR_FPGAINTF_EMAC_REG,
 			    &module);
 		module |= (SYSMGR_FPGAINTF_EMAC_BIT << reg_shift);
 		regmap_write(sys_mgr_base_addr, SYSMGR_FPGAINTF_EMAC_REG,
 			     module);
+	} else {
+		ctrl &= ~SYSMGR_GEN10_EMACGRP_CTRL_PTP_REF_CLK_MASK;
 	}
 
 	regmap_write(sys_mgr_base_addr, reg_offset, ctrl);
@@ -625,6 +644,35 @@ static void socfpga_agilex5_setup_plat_dat(struct socfpga_dwmac *dwmac)
 	plat_dat->crosststamp = smtg_crosststamp;
 }
 
+static void socfpga_dwmac_setup_multi_irq(struct device *dev,
+					  struct plat_stmmacenet_data *plat,
+					  struct stmmac_resources *res)
+{
+	int i;
+
+	for (i = 0; i < plat->rx_queues_to_use; i++) {
+		if (res->rx_irq[i] <= 0) {
+			dev_dbg(dev, "Missing RX queue %d interrupt\n", i);
+			goto mac_irq_mode;
+		}
+	}
+
+	for (i = 0; i < plat->tx_queues_to_use; i++) {
+		if (res->tx_irq[i] <= 0) {
+			dev_dbg(dev, "Missing TX queue %d interrupt\n", i);
+			goto mac_irq_mode;
+		}
+	}
+
+	plat->flags |= STMMAC_FLAG_MULTI_MSI_EN;
+	dev_info(dev, "Multi-IRQ mode (per queue IRQs) selected\n");
+	return;
+
+mac_irq_mode:
+	plat->flags &= ~STMMAC_FLAG_MULTI_MSI_EN;
+	dev_dbg(dev, "MAC IRQ mode selected\n");
+}
+
 static int socfpga_dwmac_probe(struct platform_device *pdev)
 {
 	struct plat_stmmacenet_data *plat_dat;
@@ -685,6 +733,8 @@ static int socfpga_dwmac_probe(struct platform_device *pdev)
 	dwmac->mac_interface = plat_dat->phy_interface;
 
 	ops->setup_plat_dat(dwmac);
+
+	socfpga_dwmac_setup_multi_irq(dev, plat_dat, &stmmac_res);
 
 	return devm_stmmac_pltfr_probe(pdev, plat_dat, &stmmac_res);
 }

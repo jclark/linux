@@ -41,7 +41,6 @@
 #define DWMAC_CORE_5_20		0x52
 #define DWXGMAC_CORE_2_10	0x21
 #define DWXGMAC_CORE_2_20	0x22
-#define DWXGMAC_CORE_3_20	0x32
 #define DWXLGMAC_CORE_2_00	0x20
 
 /* Device ID */
@@ -269,6 +268,18 @@ struct stmmac_safety_stats {
 #define CSR_F_800M	800000000
 
 #define	MAC_CSR_H_FRQ_MASK	0x20
+
+/* MAC_FSM_ACT_Timer.NTMRMD timeout durations */
+#define STMMAC_NTMRMD_1US		0x1
+#define STMMAC_NTMRMD_1MS		0x2
+#define STMMAC_NTMRMD_16MS		0x3
+#define STMMAC_NTMRMD_64MS		0x4
+#define STMMAC_NTMRMD_256MS		0x5
+#define STMMAC_NTMRMD_1SEC		0x6
+#define STMMAC_NTMRMD_4SEC		0x7
+#define STMMAC_NTMRMD_16SEC		0x8
+#define STMMAC_NTMRMD_32SEC		0x9
+#define STMMAC_NTMRMD_64SEC		0xa
 
 #define HASH_TABLE_SIZE 64
 #define PAUSE_TIME 0xffff
@@ -651,17 +662,11 @@ struct mac_device_info {
 	 */
 	spinlock_t irq_ctrl_lock;
 
-	/* XGMAC: serialises the reads of the timestamp status register, and
-	 * protects tx_ts.
+	/* XGMAC: serialises the interrupt handler's and the TX path's reads of
+	 * the timestamp status register, and protects tx_ts.
 	 */
 	spinlock_t ts_status_lock;
 	DECLARE_KFIFO(tx_ts, u64, STMMAC_XGMAC_TX_TS_NUM);
-	/* XGMAC: the internal snapshot a cross-timestamp waits for, also
-	 * protected by ts_status_lock.
-	 */
-	bool int_snapshot_wait;
-	bool int_snapshot_done;
-	u64 int_snapshot;
 };
 
 struct stmmac_rx_routing {
