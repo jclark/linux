@@ -4,6 +4,7 @@
  * stmmac XGMAC support.
  */
 
+#include <linux/bitfield.h>
 #include <linux/bitrev.h>
 #include <linux/crc32.h>
 #include <linux/iopoll.h>
@@ -126,6 +127,7 @@ static void dwxgmac2_rx_queue_prio(struct mac_device_info *hw, u32 prio,
 	 * clear them from others queues
 	 */
 	if (queue < 4) {
+		ctrl2 &= ~XGMAC_PSRQ(queue);
 		ctrl2 |= (prio << XGMAC_PSRQ_SHIFT(queue)) &
 						XGMAC_PSRQ(queue);
 
@@ -134,6 +136,7 @@ static void dwxgmac2_rx_queue_prio(struct mac_device_info *hw, u32 prio,
 	} else {
 		queue -= 4;
 
+		ctrl3 &= ~XGMAC_PSRQ(queue);
 		ctrl3 |= (prio << XGMAC_PSRQ_SHIFT(queue)) &
 						XGMAC_PSRQ(queue);
 
@@ -842,7 +845,8 @@ static void dwxgmac3_handle_dma_err(struct net_device *ndev,
 
 static int
 dwxgmac3_safety_feat_config(void __iomem *ioaddr, unsigned int asp,
-			    struct stmmac_safety_feature_cfg *safety_cfg)
+			    struct stmmac_safety_feature_cfg *safety_cfg,
+			    unsigned int csr_clk_mhz)
 {
 	u32 value;
 
@@ -878,7 +882,26 @@ dwxgmac3_safety_feat_config(void __iomem *ioaddr, unsigned int asp,
 	value |= XGMAC_TMOUTEN; /* FSM Timeout Feature */
 	writel(value, ioaddr + XGMAC_MAC_FSM_CONTROL);
 
-	/* 5. Enable Data Path Parity Protection */
+	/* Program the FSM active timer so the timeout checker actually fires.
+	 * TMR is the number of CSR clocks per 1us tic, i.e. csr_clk in MHz.
+	 * Use a 4s timeout.
+	 */
+	if (csr_clk_mhz) {
+		value = readl(ioaddr + XGMAC_MAC_FSM_ACT_TIMER);
+		value &= ~(XGMAC_MAC_FSM_ACT_TIMER_NTMRMD |
+			   XGMAC_MAC_FSM_ACT_TIMER_TMR);
+		value |= FIELD_PREP(XGMAC_MAC_FSM_ACT_TIMER_NTMRMD,
+				    STMMAC_NTMRMD_4SEC) |
+			 FIELD_PREP(XGMAC_MAC_FSM_ACT_TIMER_TMR, csr_clk_mhz);
+		writel(value, ioaddr + XGMAC_MAC_FSM_ACT_TIMER);
+	}
+
+	/* 5. Enable CSR Parity Protection */
+	value = readl(ioaddr + XGMAC_MAC_SCSR_CONTROL);
+	value |= XGMAC_CPEN; /* CSR Parity Feature */
+	writel(value, ioaddr + XGMAC_MAC_SCSR_CONTROL);
+
+	/* 6. Enable Data Path Parity Protection */
 	value = readl(ioaddr + XGMAC_MTL_DPP_CONTROL);
 	/* already enabled by default, explicit enable it again */
 	value &= ~XGMAC_DPP_DISABLE;
@@ -1147,96 +1170,61 @@ re_enable:
 	return ret;
 }
 
-/* Give one auxiliary snapshot to whoever it belongs to. trig is the ATSSTN
- * field, one bit per trigger input: the internal trigger's snapshot goes to a
- * waiting cross-timestamp, the others are external timestamp events.
- */
-static void dwxgmac2_aux_snapshot(struct stmmac_priv *priv, u32 trig, u64 ts)
-{
-	u32 int_trig = FIELD_GET(PTP_ACR_MASK, priv->plat->int_snapshot_num);
-	struct mac_device_info *hw = priv->hw;
-	struct ptp_clock_event event;
-	unsigned int chan;
-	unsigned long ext;
-
-	if ((trig & int_trig) && hw->int_snapshot_wait) {
-		hw->int_snapshot = ts;
-		hw->int_snapshot_wait = false;
-		hw->int_snapshot_done = true;
-	}
-
-	ext = trig & ~int_trig;
-	if (!(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) ||
-	    !priv->ptp_clock)
-		return;
-
-	event.type = PTP_CLOCK_EXTTS;
-	event.timestamp = ts;
-	for_each_set_bit(chan, &ext, 4) {
-		event.index = chan;
-		ptp_clock_event(priv->ptp_clock, &event);
-	}
-}
-
-/* A read of the timestamp status register clears the timestamp interrupt
- * status, so the interrupt handler, the TX path and the cross-timestamp all
- * read it here, with ts_status_lock held.
- *
- * The auxiliary snapshot FIFO is shared by all the trigger inputs. The status
- * register's ATSSTN field says which trigger made the snapshot at the head of
- * the FIFO, so read the status before each snapshot.
+/* The interrupt handler and the TX path read the timestamp status register
+ * here, with ts_status_lock held. smtg_crosststamp() polls the register
+ * without the lock, but only while no external timestamp channel is on, when
+ * this function does not read the snapshots.
  */
 static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 {
 	struct mac_device_info *hw = priv->hw;
 	void __iomem *ioaddr = hw->pcsr;
+	u32 status, num_snapshot, acr, i;
+	struct ptp_clock_event event;
 	unsigned long flags;
-	u32 status, trig;
-	int i;
 	u64 ts;
 
-	/* Each read of the status acknowledges the snapshots that have come
-	 * since the last one, so empty the FIFO: a snapshot left behind would
-	 * raise no interrupt. The FIFO holds 16, so stop at twice that only
-	 * if triggers keep coming about as fast as they are read.
+	status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
+
+	/* A waiting TX timestamp holds the interrupt asserted until it is read:
+	 * read it and keep it for the TX path.
 	 */
-	for (i = 0; i < 32; i++) {
-		status = readl(ioaddr + XGMAC_TIMESTAMP_STATUS);
+	if (status & XGMAC_TXTSC) {
+		ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) & XGMAC_TXTSSTSLO;
+		ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) * 1000000000ULL;
 
-		/* A waiting TX timestamp holds the interrupt asserted until it
-		 * is read: read it and keep it for the TX path.
-		 */
-		if (status & XGMAC_TXTSC) {
-			ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) &
-			     XGMAC_TXTSSTSLO;
-			ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) *
-			      1000000000ULL;
+		/* If the queue is full, drop the new one, as the MAC does */
+		kfifo_put(&hw->tx_ts, ts);
+	}
 
-			if (kfifo_is_full(&hw->tx_ts))
-				kfifo_skip(&hw->tx_ts);
-			kfifo_put(&hw->tx_ts, ts);
-		}
+	/* Without an external timestamp channel, the snapshots in the FIFO
+	 * belong to a cross-timestamp.
+	 */
+	if (!(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) ||
+	    !priv->ptp_clock)
+		return;
 
-		if (!FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, status))
-			return;
+	num_snapshot = FIELD_GET(XGMAC_TIMESTAMP_ATSNS_MASK, status);
+	if (!num_snapshot)
+		return;
 
-		/* Leave the FIFO alone when nobody wants its snapshots */
-		if (!(priv->plat->flags & STMMAC_FLAG_EXT_SNAPSHOT_EN) &&
-		    !hw->int_snapshot_wait)
-			return;
+	acr = readl(priv->ptpaddr + PTP_ACR);
+	/* stmmac_enable() sets the flag before it writes the channel to
+	 * PTP_ACR, so it is possible that no channel is selected.
+	 */
+	if (!FIELD_GET(PTP_ACR_MASK, acr))
+		return;
 
-		/* ATSSTN is there only with more than one trigger input */
-		if (priv->dma_cap.aux_snapshot_n > 1)
-			trig = FIELD_GET(XGMAC_TIMESTAMP_ATSSTN_MASK, status);
-		else
-			trig = BIT(0);
+	event.type = PTP_CLOCK_EXTTS;
+	event.index = ilog2(FIELD_GET(PTP_ACR_MASK, acr));
 
-		/* Reading the snapshot takes it off the FIFO */
+	for (i = 0; i < num_snapshot; i++) {
 		read_lock_irqsave(&priv->ptp_lock, flags);
 		stmmac_get_ptptime(priv, priv->ptpaddr, &ts);
 		read_unlock_irqrestore(&priv->ptp_lock, flags);
 
-		dwxgmac2_aux_snapshot(priv, trig, ts);
+		event.timestamp = ts;
+		ptp_clock_event(priv->ptp_clock, &event);
 	}
 }
 
@@ -1248,9 +1236,9 @@ void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
 	if (!(readl(ioaddr + XGMAC_INT_STATUS) & XGMAC_INT_TSIS))
 		return;
 
-	/* Read the status only while the timestamp interrupt is enabled.
-	 * Otherwise the TX path and the cross-timestamp read it when they
-	 * need to.
+	/* Read the status only while the timestamp interrupt is enabled. TSIS
+	 * is also set while it is disabled, for example by a TX timestamp,
+	 * which the TX path then reads.
 	 */
 	spin_lock_irqsave(&priv->hw->ts_status_lock, flags);
 	if (readl(ioaddr + XGMAC_INT_EN) & XGMAC_TSIE)
@@ -1287,61 +1275,6 @@ static int dwxgmac2_get_mac_tx_timestamp(struct stmmac_priv *priv, u64 *ts)
 	return 0;
 }
 
-/* For a cross-timestamp: take what is in the auxiliary snapshot FIFO now, so
- * that it goes to its owners, then wait for the internal trigger's snapshot.
- * The caller fires the internal trigger after this, then calls
- * dwxgmac2_int_snapshot_get(). The caller serialises cross-timestamps.
- */
-void dwxgmac2_int_snapshot_start(struct stmmac_priv *priv)
-{
-	struct mac_device_info *hw = priv->hw;
-	unsigned long flags;
-
-	spin_lock_irqsave(&hw->ts_status_lock, flags);
-	hw->int_snapshot_wait = false;
-	dwxgmac2_timestamp_status(priv);
-	hw->int_snapshot_done = false;
-	hw->int_snapshot_wait = true;
-	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
-}
-
-static bool dwxgmac2_int_snapshot_take(struct stmmac_priv *priv, u64 *ts)
-{
-	struct mac_device_info *hw = priv->hw;
-	unsigned long flags;
-	bool done;
-
-	spin_lock_irqsave(&hw->ts_status_lock, flags);
-	if (!hw->int_snapshot_done)
-		dwxgmac2_timestamp_status(priv);
-	done = hw->int_snapshot_done;
-	*ts = hw->int_snapshot;
-	spin_unlock_irqrestore(&hw->ts_status_lock, flags);
-
-	return done;
-}
-
-/* The internal trigger's snapshot, taken off the FIFO here or by the
- * interrupt handler.
- */
-int dwxgmac2_int_snapshot_get(struct stmmac_priv *priv, u64 *ts)
-{
-	struct mac_device_info *hw = priv->hw;
-	unsigned long flags;
-	bool done;
-	int ret;
-
-	ret = read_poll_timeout(dwxgmac2_int_snapshot_take, done, done, 100,
-				10000, false, priv, ts);
-	if (ret) {
-		spin_lock_irqsave(&hw->ts_status_lock, flags);
-		hw->int_snapshot_wait = false;
-		spin_unlock_irqrestore(&hw->ts_status_lock, flags);
-	}
-
-	return ret;
-}
-
 static int dwxgmac2_flex_pps_config(void __iomem *ioaddr, int index,
 				    struct stmmac_pps_cfg *cfg, bool enable,
 				    u32 sub_second_inc, u32 systime_flags)
@@ -1369,27 +1302,16 @@ static int dwxgmac2_flex_pps_config(void __iomem *ioaddr, int index,
 
 	/* XGMAC Core has 4 PPS outputs at most.
 	 *
-	 * Prior XGMAC Core 3.20, only PPSEN0 is writable: PPSEN{1,2,3} are
-	 * read-only reserved to 0. PPSEN0 selects Fixed mode or Flexible mode
-	 * for every output: while it is clear, PPS{1,2,3} carry the Fixed mode
-	 * signal of PPS0 rather than their own pulse train. So set PPSEN0 for
-	 * any output, clearing the rest of the PPS0 field first so that
-	 * PPSCTRL0 is not taken as a command: PPS0 is then stopped.
-	 * Setting PPSEN{1,2,3} does not make things worse ;-)
+	 * Prior XGMAC Core 3.20, Fixed mode or Flexible mode are selectable for
+	 * PPS0 only via PPSEN0. PPS{1,2,3} are in Flexible mode by default,
+	 * and can not be switched to Fixed mode, since PPSEN{1,2,3} are
+	 * read-only reserved to 0.
+	 * But we always set PPSEN{1,2,3} do not make things worse ;-)
 	 *
 	 * From XGMAC Core 3.20 and later, PPSEN{0,1,2,3} are writable and must
 	 * be set, or the PPS outputs stay in Fixed PPS mode by default.
 	 */
 	val |= XGMAC_PPSENx(index);
-	if (index && !(val & XGMAC_PPSENx(0))) {
-		u32 version = readl(ioaddr + GMAC4_VERSION);
-
-		if (FIELD_GET(DWMAC_USERVER, version) == DWXGMAC_ID &&
-		    FIELD_GET(DWMAC_SNPSVER, version) < DWXGMAC_CORE_3_20) {
-			val &= ~XGMAC_PPSx_MASK(0);
-			val |= XGMAC_PPSENx(0);
-		}
-	}
 
 	writel(cfg->start.tv_sec, ioaddr + XGMAC_PPSx_TARGET_TIME_SEC(index));
 

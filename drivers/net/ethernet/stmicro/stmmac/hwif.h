@@ -60,6 +60,8 @@ struct stmmac_desc_ops {
 	u16 (*get_rx_vlan_tci)(struct dma_desc *p);
 	/* Get the valid status of descriptor */
 	bool (*get_rx_vlan_valid)(struct dma_desc *p);
+	/* Get the vlan tag proto from the descriptor */
+	u16 (*get_rx_vlan_proto)(struct dma_desc *p);
 	/* Return the transmit status looking at the TDES1 */
 	int (*tx_status)(struct stmmac_extra_stats *x,
 			 struct dma_desc *p, void __iomem *ioaddr);
@@ -378,7 +380,8 @@ struct stmmac_ops {
 			     bool srgmi_ral);
 	/* Safety Features */
 	int (*safety_feat_config)(void __iomem *ioaddr, unsigned int asp,
-				  struct stmmac_safety_feature_cfg *safety_cfg);
+				  struct stmmac_safety_feature_cfg *safety_cfg,
+				  unsigned int csr_clk_mhz);
 	int (*safety_feat_irq_status)(struct net_device *ndev,
 			void __iomem *ioaddr, unsigned int asp,
 			struct stmmac_safety_stats *stats);
@@ -509,8 +512,6 @@ struct stmmac_hwtimestamp {
 	void (*get_ptptime)(void __iomem *ioaddr, u64 *ptp_time);
 	void (*timestamp_interrupt)(struct stmmac_priv *priv);
 	void (*hwtstamp_correct_latency)(struct stmmac_priv *priv);
-	void (*int_snapshot_start)(struct stmmac_priv *priv);
-	int (*int_snapshot_get)(struct stmmac_priv *priv, u64 *ts);
 };
 
 #define stmmac_config_hw_tstamping(__priv, __args...) \
@@ -531,10 +532,6 @@ struct stmmac_hwtimestamp {
 	stmmac_do_void_callback(__priv, ptp, timestamp_interrupt, __args)
 #define stmmac_hwtstamp_correct_latency(__priv, __args...) \
 	stmmac_do_void_callback(__priv, ptp, hwtstamp_correct_latency, __args)
-#define stmmac_int_snapshot_start(__priv, __args...) \
-	stmmac_do_void_callback(__priv, ptp, int_snapshot_start, __args)
-#define stmmac_int_snapshot_get(__priv, __args...) \
-	stmmac_do_callback(__priv, ptp, int_snapshot_get, __args)
 
 struct stmmac_tx_queue;
 struct stmmac_rx_queue;
