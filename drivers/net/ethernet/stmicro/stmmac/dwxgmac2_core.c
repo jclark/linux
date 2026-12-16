@@ -1170,10 +1170,10 @@ re_enable:
 	return ret;
 }
 
-/* A read of the timestamp status register clears the timestamp interrupt
- * status, so the interrupt handler and the TX path both read it here, with
- * ts_status_lock held. smtg_crosststamp() reads it only while the interrupt is
- * disabled.
+/* The interrupt handler and the TX path read the timestamp status register
+ * here, with ts_status_lock held. smtg_crosststamp() polls the register
+ * without the lock, but only while no external timestamp channel is on, when
+ * this function does not read the snapshots.
  */
 static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 {
@@ -1193,6 +1193,7 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 		ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) & XGMAC_TXTSSTSLO;
 		ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) * 1000000000ULL;
 
+		/* If the queue is full, drop the new one, as the MAC does */
 		kfifo_put(&hw->tx_ts, ts);
 	}
 
