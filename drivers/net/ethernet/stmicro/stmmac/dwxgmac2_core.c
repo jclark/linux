@@ -1193,8 +1193,6 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 		ts = readl(ioaddr + XGMAC_TXTIMESTAMP_NSEC) & XGMAC_TXTSSTSLO;
 		ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) * 1000000000ULL;
 
-		if (kfifo_is_full(&hw->tx_ts))
-			kfifo_skip(&hw->tx_ts);
 		kfifo_put(&hw->tx_ts, ts);
 	}
 
