@@ -1236,9 +1236,9 @@ void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
 	if (!(readl(ioaddr + XGMAC_INT_STATUS) & XGMAC_INT_TSIS))
 		return;
 
-	/* Read the status only while the timestamp interrupt is enabled. The
-	 * read clears the interrupt status, which the dwmac-socfpga
-	 * cross-timestamp polls.
+	/* Read the status only while the timestamp interrupt is enabled. TSIS
+	 * is also set while it is disabled, for example by a TX timestamp,
+	 * which the TX path then reads.
 	 */
 	spin_lock_irqsave(&priv->hw->ts_status_lock, flags);
 	if (readl(ioaddr + XGMAC_INT_EN) & XGMAC_TSIE)
