@@ -86,6 +86,8 @@ struct ptp_system_timestamp {
  *                          will be assumed. Note that PTP_STRICT_FLAGS must
  *                          be set if the drivers wants to honor
  *                          PTP_EXTTS_REQUEST2 and any future flags.
+ *                          A driver that sets PTP_TIMESTAMP_FRAC must set
+ *                          timestamp_frac in every PTP_CLOCK_EXTTS event.
  *
  * @pin_config: Array of length 'n_pins'. If the number of
  *              programmable pins is nonzero, then drivers must
@@ -242,6 +244,11 @@ enum ptp_clock_events {
  * @type:  One of the ptp_clock_events enumeration values.
  * @index: Identifies the source of the event.
  * @timestamp: When the event occurred (%PTP_CLOCK_EXTTS only).
+ * @timestamp_frac: Fraction of a nanosecond to add to @timestamp, in
+ *                  units of 2^-32 ns, so that @timestamp is the time
+ *                  rounded to the nearest nanosecond (%PTP_CLOCK_EXTTS
+ *                  only). Read only if the driver sets %PTP_TIMESTAMP_FRAC
+ *                  in &ptp_clock_info.supported_extts_flags.
  * @offset:    When the event occurred (%PTP_CLOCK_EXTOFF only).
  * @pps_times: When the event occurred (%PTP_CLOCK_PPSUSR only).
  */
@@ -250,7 +257,10 @@ struct ptp_clock_event {
 	int type;
 	int index;
 	union {
-		u64 timestamp;
+		struct {
+			u64 timestamp;
+			s32 timestamp_frac;
+		};
 		s64 offset;
 		struct pps_event_time pps_times;
 	};

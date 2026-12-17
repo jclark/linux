@@ -46,7 +46,7 @@ static inline int queue_free(struct timestamp_event_queue *q)
 }
 
 static void enqueue_external_timestamp(struct timestamp_event_queue *queue,
-				       struct ptp_clock_event *src)
+				       struct ptp_clock_event *src, s32 frac)
 {
 	struct ptp_extts_event *dst;
 	struct timespec64 offset_ts;
@@ -72,6 +72,7 @@ static void enqueue_external_timestamp(struct timestamp_event_queue *queue,
 	dst->flags = PTP_EXTTS_EVENT_VALID;
 	dst->t.sec = seconds;
 	dst->t.nsec = remainder;
+	dst->t.nsec_frac = frac;
 	if (src->type == PTP_CLOCK_EXTOFF)
 		dst->flags |= PTP_EXT_OFFSET;
 
@@ -553,6 +554,7 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 	struct timestamp_event_queue *tsevq;
 	struct pps_event_time evt;
 	unsigned long flags;
+	s32 frac = 0;
 
 	switch (event->type) {
 
@@ -561,11 +563,16 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 
 	case PTP_CLOCK_EXTTS:
 	case PTP_CLOCK_EXTOFF:
+		/* Other drivers may leave timestamp_frac uninitialised. */
+		if (event->type == PTP_CLOCK_EXTTS &&
+		    (ptp->info->supported_extts_flags & PTP_TIMESTAMP_FRAC))
+			frac = event->timestamp_frac;
+
 		/* Enqueue timestamp on selected queues */
 		spin_lock_irqsave(&ptp->tsevqs_lock, flags);
 		list_for_each_entry(tsevq, &ptp->tsevqs, qlist) {
 			if (test_bit((unsigned int)event->index, tsevq->mask))
-				enqueue_external_timestamp(tsevq, event);
+				enqueue_external_timestamp(tsevq, event, frac);
 		}
 		spin_unlock_irqrestore(&ptp->tsevqs_lock, flags);
 		wake_up_interruptible(&ptp->tsev_wq);
