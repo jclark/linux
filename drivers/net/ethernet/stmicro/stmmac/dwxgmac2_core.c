@@ -1178,8 +1178,8 @@ re_enable:
 static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 {
 	struct mac_device_info *hw = priv->hw;
-	void __iomem *ioaddr = hw->pcsr;
 	u32 status, num_snapshot, acr, i;
+	void __iomem *ioaddr = hw->pcsr;
 	struct ptp_clock_event event;
 	unsigned long flags;
 	u64 ts;
