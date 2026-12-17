@@ -33,6 +33,7 @@
 #define PTP_FALLING_EDGE   (1<<2)
 #define PTP_STRICT_FLAGS   (1<<3)
 #define PTP_EXT_OFFSET     (1<<4)
+#define PTP_TIMESTAMP_FRAC (1<<5)
 #define PTP_EXTTS_EDGES    (PTP_RISING_EDGE | PTP_FALLING_EDGE)
 
 /*
@@ -45,7 +46,8 @@
 				 PTP_RISING_EDGE |	\
 				 PTP_FALLING_EDGE |	\
 				 PTP_STRICT_FLAGS |	\
-				 PTP_EXT_OFFSET)
+				 PTP_EXT_OFFSET |	\
+				 PTP_TIMESTAMP_FRAC)
 
 /*
  * flag fields valid for the original PTP_EXTTS_REQUEST ioctl.
@@ -83,15 +85,24 @@
  * struct ptp_clock_time - represents a time value
  *
  * The sign of the seconds field applies to the whole value. The
- * nanoseconds field is always unsigned. The reserved field is
- * included for sub-nanosecond resolution, should the demand for
- * this ever appear.
+ * nanoseconds field is always unsigned.
  *
+ * The nsec_frac field is used only in a struct ptp_extts_event, and only
+ * if a PTP_EXTTS_REQUEST2 with PTP_TIMESTAMP_FRAC has succeeded for the
+ * event's channel. It is then valid in every event from that channel,
+ * including events queued before the request and events after another
+ * request enabled the channel without the flag. It is a signed fraction
+ * of a nanosecond, in units of 2^-32 ns, to be added to the time given by
+ * sec and nsec. The driver rounds to the nearest nanosecond, so nsec_frac
+ * lies in [-0.5, +0.5) ns. Otherwise the field is reserved.
  */
 struct ptp_clock_time {
 	__s64 sec;  /* seconds */
 	__u32 nsec; /* nanoseconds */
-	__u32 reserved;
+	union {
+		__s32 nsec_frac; /* fraction of a nanosecond, in 2^-32 ns */
+		__u32 reserved;
+	};
 };
 
 struct ptp_clock_caps {
