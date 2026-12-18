@@ -113,6 +113,30 @@ static int64_t pctns(struct ptp_clock_time *t)
 	return t->sec * NSEC_PER_SEC + t->nsec;
 }
 
+/*
+ * Show the time to the nearest picosecond, then nsec_frac as a signed
+ * numerator over 2^32. Subtracting that fraction of a nanosecond from the
+ * time shown gives t.nsec.
+ */
+static void show_extts_frac(struct ptp_extts_event *event)
+{
+	int32_t frac = event->t.nsec_frac;
+	uint32_t mag = frac < 0 ? -(uint32_t)frac : (uint32_t)frac;
+	long long sec = event->t.sec;
+	uint64_t half = 1ULL << 31;
+	long long ps;
+
+	/* frac + half is not negative, and half of a nanosecond is 500 ps. */
+	ps = (((uint64_t)(frac + (int64_t)half) * 1000 + half) >> 32) - 500;
+	ps += event->t.nsec * 1000LL;
+	if (ps < 0) {
+		ps += NSEC_PER_SEC * 1000LL;
+		sec--;
+	}
+	printf("event index %u at %lld.%012lld %c0x%08x\n", event->index,
+	       sec, ps, frac < 0 ? '-' : '+', mag);
+}
+
 static void usage(char *progname)
 {
 	fprintf(stderr,
@@ -120,7 +144,8 @@ static void usage(char *progname)
 		" -c         query the ptp clock's capabilities\n"
 		" -d name    device to open\n"
 		" -e val     read 'val' external time stamp events\n"
-		" -E val     enable rising (1), falling (2), or both (3) edges\n"
+		" -E val     enable rising (1), falling (2), or both (3) edges;\n"
+		"            add 4 to request the sub-nanosecond fraction\n"
 		" -f val     adjust the ptp clock frequency by 'val' ppb\n"
 		" -F chan    Enable single channel mask and keep device open for debugfs verification.\n"
 		" -g         get the ptp clock time\n"
@@ -181,7 +206,7 @@ int main(int argc, char *argv[])
 	int extts = 0;
 	unsigned long extts_ioctl = PTP_EXTTS_REQUEST;
 	const char *extts_ioctl_name = "PTP_EXTTS_REQUEST";
-	int edge = 0;
+	int extts_flags = 0;
 	int flagtest = 0;
 	int gettime = 0;
 	int index = 0;
@@ -218,9 +243,10 @@ int main(int argc, char *argv[])
 			extts = atoi(optarg);
 			break;
 		case 'E':
-			edge = atoi(optarg);
-			edge = (edge & 1 ? PTP_RISING_EDGE : 0) |
-				(edge & 2 ? PTP_FALLING_EDGE : 0);
+			extts_flags = atoi(optarg);
+			extts_flags = (extts_flags & 1 ? PTP_RISING_EDGE : 0) |
+				(extts_flags & 2 ? PTP_FALLING_EDGE : 0) |
+				(extts_flags & 4 ? PTP_TIMESTAMP_FRAC : 0);
 			break;
 		case 'f':
 			adjfreq = atoi(optarg);
@@ -453,13 +479,13 @@ int main(int argc, char *argv[])
 		if (!readonly) {
 			memset(&extts_request, 0, sizeof(extts_request));
 			extts_request.index = index;
-			extts_request.flags = PTP_ENABLE_FEATURE | edge;
+			extts_request.flags = PTP_ENABLE_FEATURE | extts_flags;
 			/*
 			 * A driver must check the edges only if they come
 			 * with PTP_EXTTS_REQUEST2. It cannot be used without
 			 * an edge.
 			 */
-			if (edge) {
+			if (extts_flags) {
 				extts_ioctl = PTP_EXTTS_REQUEST2;
 				extts_ioctl_name = "PTP_EXTTS_REQUEST2";
 			}
@@ -476,8 +502,11 @@ int main(int argc, char *argv[])
 				perror("read");
 				break;
 			}
-			printf("event index %u at %lld.%09u\n", event.index,
-			       event.t.sec, event.t.nsec);
+			if (extts_flags & PTP_TIMESTAMP_FRAC)
+				show_extts_frac(&event);
+			else
+				printf("event index %u at %lld.%09u\n",
+				       event.index, event.t.sec, event.t.nsec);
 			fflush(stdout);
 		}
 		if (!readonly) {
