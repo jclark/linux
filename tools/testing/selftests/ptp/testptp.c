@@ -244,6 +244,12 @@ int main(int argc, char *argv[])
 			break;
 		case 'E':
 			extts_flags = atoi(optarg);
+			if (!(extts_flags & 3) || (extts_flags & ~7)) {
+				fprintf(stderr,
+					"edges must be 1, 2 or 3, optionally plus 4; was given %s\n",
+					optarg);
+				return -1;
+			}
 			extts_flags = (extts_flags & 1 ? PTP_RISING_EDGE : 0) |
 				(extts_flags & 2 ? PTP_FALLING_EDGE : 0) |
 				(extts_flags & 4 ? PTP_TIMESTAMP_FRAC : 0);
