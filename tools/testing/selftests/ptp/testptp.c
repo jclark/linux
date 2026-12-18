@@ -179,6 +179,8 @@ int main(int argc, char *argv[])
 	int adjphase = 0;
 	int capabilities = 0;
 	int extts = 0;
+	unsigned long extts_ioctl = PTP_EXTTS_REQUEST;
+	const char *extts_ioctl_name = "PTP_EXTTS_REQUEST";
 	int edge = 0;
 	int flagtest = 0;
 	int gettime = 0;
@@ -452,8 +454,17 @@ int main(int argc, char *argv[])
 			memset(&extts_request, 0, sizeof(extts_request));
 			extts_request.index = index;
 			extts_request.flags = PTP_ENABLE_FEATURE | edge;
-			if (ioctl(fd, PTP_EXTTS_REQUEST, &extts_request)) {
-				perror("PTP_EXTTS_REQUEST");
+			/*
+			 * A driver must check the edges only if they come
+			 * with PTP_EXTTS_REQUEST2. It cannot be used without
+			 * an edge.
+			 */
+			if (edge) {
+				extts_ioctl = PTP_EXTTS_REQUEST2;
+				extts_ioctl_name = "PTP_EXTTS_REQUEST2";
+			}
+			if (ioctl(fd, extts_ioctl, &extts_request)) {
+				perror(extts_ioctl_name);
 				extts = 0;
 			} else {
 				puts("external time stamp request okay");
@@ -472,9 +483,8 @@ int main(int argc, char *argv[])
 		if (!readonly) {
 			/* Disable the feature again. */
 			extts_request.flags = 0;
-			if (ioctl(fd, PTP_EXTTS_REQUEST, &extts_request)) {
-				perror("PTP_EXTTS_REQUEST");
-			}
+			if (ioctl(fd, extts_ioctl, &extts_request))
+				perror(extts_ioctl_name);
 		}
 	}
 
