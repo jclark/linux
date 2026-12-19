@@ -228,6 +228,18 @@ config PTP_1588_CLOCK_OCP
 
 	  More information is available at http://www.timingcard.com/
 
+config PTP_1588_CLOCK_OCP_PLATFORM
+	tristate "OpenCompute Time Card FPGA platform clock"
+	depends on PTP_1588_CLOCK && HAS_IOMEM && OF
+	help
+	  Support the memory-mapped Time Card clock and timestamp
+	  inputs in the DE25-Nano OCP core. These FPGA blocks use AXI4-Lite
+	  register windows and individual level interrupts. The driver
+	  exposes a PTP hardware clock with timestamps and optional signal generators.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called ptp_ocp_platform.
+
 config PTP_DFL_TOD
 	tristate "FPGA DFL ToD Driver"
 	depends on FPGA_DFL

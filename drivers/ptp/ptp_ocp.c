@@ -29,6 +29,8 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 
+#include "ptp_ocp_hw.h"
+
 #define PCI_DEVICE_ID_META_TIMECARD		0x0400
 
 #define PCI_VENDOR_ID_CELESTICA			0x18d4
@@ -43,31 +45,6 @@
 
 static struct class timecard_class = {
 	.name		= "timecard",
-};
-
-struct ocp_reg {
-	u32	ctrl;
-	u32	status;
-	u32	select;
-	u32	version;
-	u32	time_ns;
-	u32	time_sec;
-	u32	__pad0[2];
-	u32	adjust_ns;
-	u32	adjust_sec;
-	u32	__pad1[2];
-	u32	offset_ns;
-	u32	offset_window_ns;
-	u32	__pad2[2];
-	u32	drift_ns;
-	u32	drift_window_ns;
-	u32	__pad3[6];
-	u32	servo_offset_p;
-	u32	servo_offset_i;
-	u32	servo_drift_p;
-	u32	servo_drift_i;
-	u32	status_offset;
-	u32	status_drift;
 };
 
 struct ptp_ocp_servo_conf {
@@ -93,19 +70,10 @@ struct ptp_ocp_adva_info {
 	bool				has_cpld;
 };
 
-#define OCP_CTRL_ENABLE		BIT(0)
-#define OCP_CTRL_ADJUST_TIME	BIT(1)
-#define OCP_CTRL_ADJUST_OFFSET	BIT(2)
-#define OCP_CTRL_ADJUST_DRIFT	BIT(3)
-#define OCP_CTRL_ADJUST_SERVO	BIT(8)
-#define OCP_CTRL_READ_TIME_REQ	BIT(30)
-#define OCP_CTRL_READ_TIME_DONE	BIT(31)
-
 #define OCP_STATUS_IN_SYNC	BIT(0)
 #define OCP_STATUS_IN_HOLDOVER	BIT(1)
 
 #define OCP_SELECT_CLK_NONE	0
-#define OCP_SELECT_CLK_REG	0xfe
 
 struct tod_reg {
 	u32	ctrl;
@@ -131,25 +99,6 @@ struct tod_reg {
 #define TOD_STATUS_UTC_VALID		BIT(8)
 #define TOD_STATUS_LEAP_ANNOUNCE	BIT(12)
 #define TOD_STATUS_LEAP_VALID		BIT(16)
-
-struct ts_reg {
-	u32	enable;
-	u32	error;
-	u32	polarity;
-	u32	version;
-	u32	__pad0[4];
-	u32	cable_delay;
-	u32	__pad1[3];
-	u32	intr;
-	u32	intr_mask;
-	u32	event_count;
-	u32	__pad2[1];
-	u32	ts_count;
-	u32	time_ns;
-	u32	time_sec;
-	u32	data_width;
-	u32	data;
-};
 
 struct pps_reg {
 	u32	ctrl;
@@ -1516,31 +1465,7 @@ static int
 __ptp_ocp_gettime_locked(struct ptp_ocp *bp, struct timespec64 *ts,
 			 struct ptp_system_timestamp *sts)
 {
-	u32 ctrl, time_sec, time_ns;
-	int i;
-
-	ptp_read_system_prets(sts);
-
-	ctrl = OCP_CTRL_READ_TIME_REQ | OCP_CTRL_ENABLE;
-	iowrite32(ctrl, &bp->reg->ctrl);
-
-	for (i = 0; i < 100; i++) {
-		ctrl = ioread32(&bp->reg->ctrl);
-		if (ctrl & OCP_CTRL_READ_TIME_DONE)
-			break;
-	}
-	ptp_read_system_postts(sts);
-
-	if (sts && bp->ts_window_adjust)
-		sts->post_sts.systime -= bp->ts_window_adjust;
-
-	time_ns = ioread32(&bp->reg->time_ns);
-	time_sec = ioread32(&bp->reg->time_sec);
-
-	ts->tv_sec = time_sec;
-	ts->tv_nsec = time_ns;
-
-	return ctrl & OCP_CTRL_READ_TIME_DONE ? 0 : -ETIMEDOUT;
+	return ocp_hw_read(bp->reg, ts, sts, bp->ts_window_adjust);
 }
 
 static int
@@ -1561,23 +1486,7 @@ ptp_ocp_gettimex(struct ptp_clock_info *ptp_info, struct timespec64 *ts,
 static void
 __ptp_ocp_settime_locked(struct ptp_ocp *bp, const struct timespec64 *ts)
 {
-	u32 ctrl, time_sec, time_ns;
-	u32 select;
-
-	time_ns = ts->tv_nsec;
-	time_sec = ts->tv_sec;
-
-	select = ioread32(&bp->reg->select);
-	iowrite32(OCP_SELECT_CLK_REG, &bp->reg->select);
-
-	iowrite32(time_ns, &bp->reg->adjust_ns);
-	iowrite32(time_sec, &bp->reg->adjust_sec);
-
-	ctrl = OCP_CTRL_ADJUST_TIME | OCP_CTRL_ENABLE;
-	iowrite32(ctrl, &bp->reg->ctrl);
-
-	/* restore clock selection */
-	iowrite32(select >> 16, &bp->reg->select);
+	ocp_hw_set(bp->reg, ts);
 }
 
 static int
@@ -1596,19 +1505,7 @@ ptp_ocp_settime(struct ptp_clock_info *ptp_info, const struct timespec64 *ts)
 static void
 __ptp_ocp_adjtime_locked(struct ptp_ocp *bp, u32 adj_val)
 {
-	u32 select, ctrl;
-
-	select = ioread32(&bp->reg->select);
-	iowrite32(OCP_SELECT_CLK_REG, &bp->reg->select);
-
-	iowrite32(adj_val, &bp->reg->offset_ns);
-	iowrite32(NSEC_PER_SEC, &bp->reg->offset_window_ns);
-
-	ctrl = OCP_CTRL_ADJUST_OFFSET | OCP_CTRL_ENABLE;
-	iowrite32(ctrl, &bp->reg->ctrl);
-
-	/* restore clock selection */
-	iowrite32(select >> 16, &bp->reg->select);
+	ocp_hw_adjust(bp->reg, adj_val);
 }
 
 static void
@@ -2516,7 +2413,6 @@ ptp_ocp_ts_irq(int irq, void *priv)
 	struct ptp_ocp_ext_src *ext = priv;
 	struct ts_reg __iomem *reg = ext->mem;
 	struct ptp_clock_event ev;
-	u32 sec, nsec;
 
 	if (ext == ext->bp->pps) {
 		if (ext->bp->pps_req_map & OCP_REQ_PPS) {
@@ -2528,13 +2424,9 @@ ptp_ocp_ts_irq(int irq, void *priv)
 			goto out;
 	}
 
-	/* XXX should fix API - this converts s/ns -> ts -> s/ns */
-	sec = ioread32(&reg->time_sec);
-	nsec = ioread32(&reg->time_ns);
-
 	ev.type = PTP_CLOCK_EXTTS;
 	ev.index = ext->info->index;
-	ev.timestamp = sec * NSEC_PER_SEC + nsec;
+	ev.timestamp = ocp_hw_timestamp(reg);
 
 	ptp_clock_event(ext->bp->ptp, &ev);
 
@@ -2571,9 +2463,7 @@ ptp_ocp_ts_enable(void *priv, u32 req, bool enable)
 	} else {
 		int irq_vec = pci_irq_vector(bp->pdev, ext->irq_vec);
 
-		iowrite32(0, &reg->intr_mask);
-		iowrite32(0, &reg->enable);
-		ioread32(&reg->intr_mask);
+		ocp_hw_disable(reg);
 		if (irq_vec > 0)
 			synchronize_irq(irq_vec);
 	}
