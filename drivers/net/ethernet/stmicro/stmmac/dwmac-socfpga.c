@@ -337,7 +337,7 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 		if (ret) {
 			netdev_err(priv->dev, "%s: Failed to clear snapshot FIFO\n",
 				   __func__);
-			goto out;
+			goto disarm;
 		}
 	}
 
@@ -356,7 +356,7 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	if (ret) {
 		netdev_err(priv->dev, "%s: Wait for time sync operation timeout\n",
 			   __func__);
-		goto out;
+		goto disarm;
 	}
 
 	*device = ns_to_ktime(ptp_time);
@@ -369,7 +369,7 @@ static int smtg_crosststamp(ktime_t *device, struct system_counterval_t *system,
 	get_smtgtime(priv->mii, SMTG_MDIO_ADDR, &smtg_time);
 	system->cycles = smtg_time;
 
-out:
+disarm:
 	/* Disarm the internal snapshot trigger, so the PTP_ACR mask does
 	 * not stay armed behind the software state.
 	 */
