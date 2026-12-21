@@ -1178,9 +1178,8 @@ static void dwxgmac2_aux_snapshot(struct stmmac_priv *priv, u32 trig, u64 ts)
 	}
 }
 
-/* A read of the timestamp status register clears the timestamp interrupt
- * status, so the interrupt handler, the TX path and the cross-timestamp all
- * read it here, with ts_status_lock held.
+/* The interrupt handler, the TX path and the cross-timestamp all read the
+ * timestamp status register here, with ts_status_lock held.
  *
  * The auxiliary snapshot FIFO is shared by all the trigger inputs. The status
  * register's ATSSTN field says which trigger made the snapshot at the head of
@@ -1212,8 +1211,9 @@ static void dwxgmac2_timestamp_status(struct stmmac_priv *priv)
 			ts += readl(ioaddr + XGMAC_TXTIMESTAMP_SEC) *
 			      1000000000ULL;
 
-			if (kfifo_is_full(&hw->tx_ts))
-				kfifo_skip(&hw->tx_ts);
+			/* If the queue is full, drop the new one, as the MAC
+			 * does
+			 */
 			kfifo_put(&hw->tx_ts, ts);
 		}
 
@@ -1248,9 +1248,9 @@ void dwxgmac2_timestamp_interrupt(struct stmmac_priv *priv)
 	if (!(readl(ioaddr + XGMAC_INT_STATUS) & XGMAC_INT_TSIS))
 		return;
 
-	/* Read the status only while the timestamp interrupt is enabled.
-	 * Otherwise the TX path and the cross-timestamp read it when they
-	 * need to.
+	/* Read the status only while the timestamp interrupt is enabled. TSIS
+	 * is also set while it is disabled, for example by a TX timestamp,
+	 * which the TX path then reads.
 	 */
 	spin_lock_irqsave(&priv->hw->ts_status_lock, flags);
 	if (readl(ioaddr + XGMAC_INT_EN) & XGMAC_TSIE)
@@ -1342,9 +1342,10 @@ int dwxgmac2_int_snapshot_get(struct stmmac_priv *priv, u64 *ts)
 	return ret;
 }
 
-static int dwxgmac2_flex_pps_config(void __iomem *ioaddr, int index,
-				    struct stmmac_pps_cfg *cfg, bool enable,
-				    u32 sub_second_inc, u32 systime_flags)
+static int __dwxgmac2_flex_pps_config(void __iomem *ioaddr, int index,
+				      struct stmmac_pps_cfg *cfg, bool enable,
+				      u32 sub_second_inc, u32 systime_flags,
+				      bool ppsen0_global)
 {
 	u32 tnsec = readl(ioaddr + XGMAC_PPSx_TARGET_TIME_NSEC(index));
 	u32 val = readl(ioaddr + XGMAC_PPS_CONTROL);
@@ -1356,16 +1357,6 @@ static int dwxgmac2_flex_pps_config(void __iomem *ioaddr, int index,
 		return -EINVAL;
 
 	val &= ~XGMAC_PPSx_MASK(index);
-
-	if (!enable) {
-		val |= XGMAC_PPSCMDx(index, XGMAC_PPSCMD_STOP);
-		val |= XGMAC_PPSENx(index);
-		writel(val, ioaddr + XGMAC_PPS_CONTROL);
-		return 0;
-	}
-
-	val |= XGMAC_PPSCMDx(index, XGMAC_PPSCMD_START);
-	val |= XGMAC_TRGTMODSELx(index, XGMAC_PPSCMD_START);
 
 	/* XGMAC Core has 4 PPS outputs at most.
 	 *
@@ -1381,15 +1372,19 @@ static int dwxgmac2_flex_pps_config(void __iomem *ioaddr, int index,
 	 * be set, or the PPS outputs stay in Fixed PPS mode by default.
 	 */
 	val |= XGMAC_PPSENx(index);
-	if (index && !(val & XGMAC_PPSENx(0))) {
-		u32 version = readl(ioaddr + GMAC4_VERSION);
-
-		if (FIELD_GET(DWMAC_USERVER, version) == DWXGMAC_ID &&
-		    FIELD_GET(DWMAC_SNPSVER, version) < DWXGMAC_CORE_3_20) {
-			val &= ~XGMAC_PPSx_MASK(0);
-			val |= XGMAC_PPSENx(0);
-		}
+	if (ppsen0_global && index && !(val & XGMAC_PPSENx(0))) {
+		val &= ~XGMAC_PPSx_MASK(0);
+		val |= XGMAC_PPSENx(0);
 	}
+
+	if (!enable) {
+		val |= XGMAC_PPSCMDx(index, XGMAC_PPSCMD_STOP);
+		writel(val, ioaddr + XGMAC_PPS_CONTROL);
+		return 0;
+	}
+
+	val |= XGMAC_PPSCMDx(index, XGMAC_PPSCMD_START);
+	val |= XGMAC_TRGTMODSELx(index, XGMAC_PPSCMD_START);
 
 	writel(cfg->start.tv_sec, ioaddr + XGMAC_PPSx_TARGET_TIME_SEC(index));
 
@@ -1416,6 +1411,28 @@ static int dwxgmac2_flex_pps_config(void __iomem *ioaddr, int index,
 	/* Finally, activate it */
 	writel(val, ioaddr + XGMAC_PPS_CONTROL);
 	return 0;
+}
+
+static int dwxgmac2_flex_pps_config(struct stmmac_priv *priv,
+				    void __iomem *ioaddr, int index,
+				    struct stmmac_pps_cfg *cfg, bool enable,
+				    u32 sub_second_inc, u32 systime_flags)
+{
+	return __dwxgmac2_flex_pps_config(ioaddr, index, cfg, enable,
+					  sub_second_inc, systime_flags,
+					  priv->synopsys_id < DWXGMAC_CORE_3_20);
+}
+
+/* Whether PPSEN0 switches every PPS output on XLGMAC is not known, so leave
+ * it unchanged when starting or stopping outputs 1-3.
+ */
+static int dwxlgmac2_flex_pps_config(struct stmmac_priv *priv,
+				     void __iomem *ioaddr, int index,
+				     struct stmmac_pps_cfg *cfg, bool enable,
+				     u32 sub_second_inc, u32 systime_flags)
+{
+	return __dwxgmac2_flex_pps_config(ioaddr, index, cfg, enable,
+					  sub_second_inc, systime_flags, false);
 }
 
 static void dwxgmac2_sarc_configure(void __iomem *ioaddr, int val)
@@ -1698,7 +1715,7 @@ const struct stmmac_ops dwxlgmac2_ops = {
 	.rss_configure = dwxgmac2_rss_configure,
 	.rxp_config = dwxgmac3_rxp_config,
 	.get_mac_tx_timestamp = dwxgmac2_get_mac_tx_timestamp,
-	.flex_pps_config = dwxgmac2_flex_pps_config,
+	.flex_pps_config = dwxlgmac2_flex_pps_config,
 	.sarc_configure = dwxgmac2_sarc_configure,
 	.config_l3_filter = dwxgmac2_config_l3_filter,
 	.config_l4_filter = dwxgmac2_config_l4_filter,
