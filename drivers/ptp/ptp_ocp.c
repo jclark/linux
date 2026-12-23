@@ -29,6 +29,7 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 
+#include "ptp_ocp_class.h"
 #include "ptp_ocp_hw.h"
 
 #define PCI_DEVICE_ID_META_TIMECARD		0x0400
@@ -42,10 +43,6 @@
 #define PCI_VENDOR_ID_ADVA			0xad5a
 #define PCI_DEVICE_ID_ADVA_TIMECARD		0x0400
 #define PCI_DEVICE_ID_ADVA_TIMECARD_X1		0x0410
-
-static struct class timecard_class = {
-	.name		= "timecard",
-};
 
 struct ptp_ocp_servo_conf {
 	u32	servo_offset_p;
@@ -1276,9 +1273,6 @@ static const struct pci_device_id ptp_ocp_pcidev_id[] = {
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, ptp_ocp_pcidev_id);
-
-static DEFINE_MUTEX(ptp_ocp_lock);
-static DEFINE_IDR(ptp_ocp_idr);
 
 static const struct ocp_selector ptp_ocp_clock[] = {
 	{ .name = "NONE",	.value = 0 },
@@ -5482,9 +5476,7 @@ ptp_ocp_dev_release(struct device *dev)
 {
 	struct ptp_ocp *bp = dev_get_drvdata(dev);
 
-	mutex_lock(&ptp_ocp_lock);
-	idr_remove(&ptp_ocp_idr, bp->id);
-	mutex_unlock(&ptp_ocp_lock);
+	ida_free(&ptp_ocp_ids, bp->id);
 }
 
 static int
@@ -5492,11 +5484,9 @@ ptp_ocp_device_init(struct ptp_ocp *bp, struct pci_dev *pdev)
 {
 	int i, err;
 
-	mutex_lock(&ptp_ocp_lock);
-	err = idr_alloc(&ptp_ocp_idr, bp, 0, 0, GFP_KERNEL);
-	mutex_unlock(&ptp_ocp_lock);
+	err = ida_alloc(&ptp_ocp_ids, GFP_KERNEL);
 	if (err < 0) {
-		dev_err(&pdev->dev, "idr_alloc failed: %d\n", err);
+		dev_err(&pdev->dev, "ida_alloc failed: %d\n", err);
 		return err;
 	}
 	bp->id = err;
@@ -5511,7 +5501,7 @@ ptp_ocp_device_init(struct ptp_ocp *bp, struct pci_dev *pdev)
 
 	device_initialize(&bp->dev);
 	dev_set_name(&bp->dev, "ocp%d", bp->id);
-	bp->dev.class = &timecard_class;
+	bp->dev.class = &ptp_ocp_class;
 	bp->dev.parent = &pdev->dev;
 	bp->dev.release = ptp_ocp_dev_release;
 	dev_set_drvdata(&bp->dev, bp);
@@ -6058,15 +6048,10 @@ ptp_ocp_init(void)
 
 	ptp_ocp_debugfs_init();
 
-	what = "timecard class";
-	err = class_register(&timecard_class);
-	if (err)
-		goto out;
-
 	what = "i2c notifier";
 	err = bus_register_notifier(&i2c_bus_type, &ptp_ocp_i2c_notifier);
 	if (err)
-		goto out_notifier;
+		goto out;
 
 	what = "ptp_ocp driver";
 	err = pci_register_driver(&ptp_ocp_driver);
@@ -6077,8 +6062,6 @@ ptp_ocp_init(void)
 
 out_register:
 	bus_unregister_notifier(&i2c_bus_type, &ptp_ocp_i2c_notifier);
-out_notifier:
-	class_unregister(&timecard_class);
 out:
 	ptp_ocp_debugfs_fini();
 	pr_err(KBUILD_MODNAME ": failed to register %s: %d\n", what, err);
@@ -6090,7 +6073,6 @@ ptp_ocp_fini(void)
 {
 	bus_unregister_notifier(&i2c_bus_type, &ptp_ocp_i2c_notifier);
 	pci_unregister_driver(&ptp_ocp_driver);
-	class_unregister(&timecard_class);
 	ptp_ocp_debugfs_fini();
 }
 

@@ -208,6 +208,9 @@ config PTP_1588_CLOCK_VMW
 	  To compile this driver as a module, choose M here: the module
 	  will be called ptp_vmw.
 
+config PTP_1588_CLOCK_OCP_CLASS
+	tristate
+
 config PTP_1588_CLOCK_OCP
 	tristate "OpenCompute TimeCard as PTP clock"
 	depends on PTP_1588_CLOCK
@@ -216,6 +219,7 @@ config PTP_1588_CLOCK_OCP
 	depends on SERIAL_8250
 	depends on !S390
 	depends on COMMON_CLK
+	select PTP_1588_CLOCK_OCP_CLASS
 	select NET_DEVLINK
 	select CRC16
 	select DPLL
@@ -231,6 +235,7 @@ config PTP_1588_CLOCK_OCP
 config PTP_1588_CLOCK_OCP_PLATFORM
 	tristate "OpenCompute Time Card FPGA platform clock"
 	depends on PTP_1588_CLOCK && HAS_IOMEM && OF
+	select PTP_1588_CLOCK_OCP_CLASS
 	help
 	  Support the memory-mapped Time Card clock and timestamp
 	  inputs in the DE25-Nano OCP core. These FPGA blocks use AXI4-Lite

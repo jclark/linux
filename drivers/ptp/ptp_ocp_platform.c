@@ -3,12 +3,14 @@
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/math64.h>
+#include <linux/pps_kernel.h>
 #include <linux/ptp_clock_kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/timekeeping.h>
 
+#include "ptp_ocp_class.h"
 #include "ptp_ocp_hw.h"
 
 #define OCP_VERSION 0x00010000
@@ -50,6 +52,8 @@ struct ocp_input {
 struct ocp_platform {
 	struct ptp_clock_info info;
 	struct ptp_clock *phc;
+	struct device *card;
+	int card_id;
 	struct ocp_reg __iomem *reg;
 	struct ocp_input input[9];
 	struct ptp_pin_desc pins[9];
@@ -388,10 +392,64 @@ static void ocp_stop(struct platform_device *pdev)
 		synchronize_irq(ocp->input[i].irq);
 }
 
+static const struct attribute_group *timecard_groups[];
+
+static void ocp_card_unregister(struct ocp_platform *ocp)
+{
+	sysfs_remove_link(&ocp->card->kobj, "pps");
+	sysfs_remove_link(&ocp->card->kobj, "ptp");
+	device_unregister(ocp->card);
+	ida_free(&ptp_ocp_ids, ocp->card_id);
+}
+
+static int ocp_card_register(struct ocp_platform *ocp, struct device *parent)
+{
+	struct pps_device *pps;
+	struct device *phc;
+	char name[32];
+	int ret;
+
+	ocp->card_id = ida_alloc(&ptp_ocp_ids, GFP_KERNEL);
+	if (ocp->card_id < 0)
+		return ocp->card_id;
+
+	ocp->card = device_create_with_groups(&ptp_ocp_class, parent, 0, ocp,
+					      ocp->base ? timecard_groups : NULL,
+					      "ocp%d", ocp->card_id);
+	if (IS_ERR(ocp->card)) {
+		ida_free(&ptp_ocp_ids, ocp->card_id);
+		return PTR_ERR(ocp->card);
+	}
+
+	snprintf(name, sizeof(name), "ptp%d", ptp_clock_index(ocp->phc));
+	phc = device_find_child_by_name(parent, name);
+	if (!phc) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	ret = sysfs_create_link(&ocp->card->kobj, &phc->kobj, "ptp");
+	put_device(phc);
+	if (ret)
+		goto fail;
+
+	pps = pps_lookup_dev(ocp->phc);
+	if (pps) {
+		ret = sysfs_create_link(&ocp->card->kobj, &pps->dev.kobj, "pps");
+		if (ret)
+			goto fail;
+	}
+	return 0;
+
+fail:
+	ocp_card_unregister(ocp);
+	return ret;
+}
+
 static void ocp_remove(struct platform_device *pdev)
 {
 	struct ocp_platform *ocp = platform_get_drvdata(pdev);
 
+	ocp_card_unregister(ocp);
 	ocp_stop(pdev);
 	ptp_clock_unregister(ocp->phc);
 }
@@ -518,6 +576,12 @@ static int ocp_probe(struct platform_device *pdev)
 		return phc ? PTR_ERR(phc) : -ENODEV;
 	scoped_guard(spinlock_irqsave, &ocp->lock)
 		ocp->phc = phc;
+	ret = ocp_card_register(ocp, dev);
+	if (ret) {
+		ocp_stop(pdev);
+		ptp_clock_unregister(phc);
+		return dev_err_probe(dev, ret, "cannot register timecard\n");
+	}
 	dev_info(dev, "ptp%d with %d JP1 inputs\n", ptp_clock_index(phc), ocp->info.n_ext_ts);
 	return 0;
 }
@@ -670,6 +734,22 @@ static ssize_t pps_output_store(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR_RW(pps_output);
 
+static ssize_t tod_baud_rate_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+	u32 val;
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	val = ioread32(ocp->base + PAGE_TOD + 0x20);
+	if (val >= ARRAY_SIZE(baudrates))
+		return -EIO;
+	return sysfs_emit(buf, "%u\n", baudrates[val]);
+}
+static DEVICE_ATTR_RO(tod_baud_rate);
+
 static ssize_t config_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct ocp_platform *ocp = dev_get_drvdata(dev);
@@ -679,12 +759,7 @@ static ssize_t config_show(struct device *dev, struct device_attribute *attr, ch
 	guard(spinlock_irqsave)(&ocp->lock);
 	if (!ocp_ready(ocp))
 		return -EIO;
-	if (!strcmp(attr->attr.name, "tod_baud")) {
-		val = ioread32(base + PAGE_TOD + 0x20);
-		if (val >= ARRAY_SIZE(baudrates))
-			return -EIO;
-		val = baudrates[val];
-	} else if (!strcmp(attr->attr.name, "tod_uart")) {
+	if (!strcmp(attr->attr.name, "tod_uart")) {
 		val = ioread32(base + CARD_UART);
 	} else {
 		val = ioread32(base + CARD_SERVO);
@@ -723,9 +798,18 @@ static ssize_t config_store(struct device *dev, struct device_attribute *attr,
 	iowrite32(val, ocp->base + offset);
 	return count;
 }
-static DEVICE_ATTR(tod_baud, 0644, config_show, config_store);
+static DEVICE_ATTR(tod_baud, 0644, tod_baud_rate_show, config_store);
 static DEVICE_ATTR(tod_uart, 0644, config_show, config_store);
 static DEVICE_ATTR(pps_input, 0644, config_show, config_store);
+
+static u32 ocp_frequency(struct ocp_platform *ocp, u32 src, u32 status)
+{
+	u32 hz = status & 0xffffff;
+
+	if (ocp->divided && ((src >= 8 && src <= 11) || src == 15))
+		hz *= 2;
+	return hz;
+}
 
 static ssize_t counter_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -746,10 +830,7 @@ static ssize_t counter_show(struct device *dev, struct device_attribute *attr, c
 	if (!(status & BIT(31)))
 		return sysfs_emit(buf, "%s %s\n", measurements[src],
 				  status & BIT(30) ? "error" : "pending");
-	status &= 0xffffff;
-	if (ocp->divided && ((src >= 8 && src <= 11) || src == 15))
-		status *= 2;
-	return sysfs_emit(buf, "%s %u Hz\n", measurements[src], status);
+	return sysfs_emit(buf, "%s %u Hz\n", measurements[src], ocp_frequency(ocp, src, status));
 }
 
 static ssize_t counter_store(struct device *dev, struct device_attribute *attr,
@@ -819,6 +900,225 @@ static const struct attribute_group ocp_group = {
 	.is_visible = ocp_visible,
 };
 static const struct attribute_group *ocp_groups[] = { &ocp_group, NULL };
+
+/*
+ * Report the active discipline. PPS and both ToD decoders share
+ * adjustment input 1.
+ */
+static ssize_t card_clock_source_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+	static const char * const names[] = { "NONE", "PPS", "TOD", "TOD" };
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	return sysfs_emit(buf, "%s\n", names[ocp_source(ocp)]);
+}
+
+static struct device_attribute card_clock_source =
+	__ATTR(clock_source, 0444, card_clock_source_show, NULL);
+
+static ssize_t ocp_clock_status(struct ocp_platform *ocp, u32 __iomem *reg, char *buf)
+{
+	u32 val;
+	int magnitude;
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	val = ioread32(reg);
+	magnitude = val & INT_MAX;
+	return sysfs_emit(buf, "%d\n", val & BIT(31) ? -magnitude : magnitude);
+}
+
+static ssize_t clock_status_drift_show(struct device *dev, struct device_attribute *attr,
+				       char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+
+	return ocp_clock_status(ocp, &ocp->reg->status_drift, buf);
+}
+static DEVICE_ATTR_RO(clock_status_drift);
+
+static ssize_t clock_status_offset_show(struct device *dev, struct device_attribute *attr,
+					char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+
+	return ocp_clock_status(ocp, &ocp->reg->status_offset, buf);
+}
+static DEVICE_ATTR_RO(clock_status_offset);
+
+static ssize_t tod_protocol_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+	int mode;
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	mode = ocp_source(ocp);
+	if (mode < 2)
+		return -ENODATA;
+	return sysfs_emit(buf, "%s\n", mode == 2 ? "UBX" : "TSIP");
+}
+static DEVICE_ATTR_RO(tod_protocol);
+
+static ssize_t utc_tai_offset_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+	u32 utc;
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	utc = ioread32(ocp->base + PAGE_TOD + 0x30);
+	if (ocp_source(ocp) < 2 || !(utc & BIT(8)))
+		return -ENODATA;
+	return sysfs_emit(buf, "%u\n", utc & 0xff);
+}
+static DEVICE_ATTR_RO(utc_tai_offset);
+
+static ssize_t gnss_sync_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+	u32 fix, status;
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	/* PPS alone cannot tell us whether the receiver has a fix. */
+	if (ocp_source(ocp) < 2)
+		return -ENODATA;
+	fix = ioread32(ocp->base + PAGE_TOD + 0x40);
+	status = ioread32(&ocp->reg->status);
+	if ((fix & BIT(28)) && (fix & BIT(16)) && (status & 3) == 1)
+		return sysfs_emit(buf, "SYNC\n");
+	return sysfs_emit(buf, "LOST\n");
+}
+static DEVICE_ATTR_RO(gnss_sync);
+
+static struct attribute *timecard_attrs[] = {
+	&card_clock_source.attr,
+	&dev_attr_clock_status_drift.attr,
+	&dev_attr_clock_status_offset.attr,
+	&dev_attr_gnss_sync.attr,
+	&dev_attr_tod_protocol.attr,
+	&dev_attr_tod_baud_rate.attr,
+	&dev_attr_utc_tai_offset.attr,
+	NULL,
+};
+static const struct attribute_group timecard_group = {
+	.attrs = timecard_attrs,
+};
+
+struct ocp_channel_attr {
+	struct device_attribute attr;
+	unsigned int index;
+};
+
+static ssize_t freq_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+	unsigned int i = container_of(attr, struct ocp_channel_attr, attr)->index;
+	void __iomem *reg = ocp->base + PAGE_FREQ(i);
+	u32 ctrl, status, src;
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	ctrl = ioread32(reg);
+	if (!strcmp(attr->attr.name, "seconds"))
+		return sysfs_emit(buf, "%u\n", ctrl & 1 ? (ctrl >> 8) & 0xff : 0);
+	if (!(ctrl & 1))
+		return 0;
+	status = ioread32(reg + 4);
+	if (status & BIT(29))
+		return sysfs_emit(buf, "overrun\n");
+	if (status & BIT(30))
+		return sysfs_emit(buf, "error\n");
+	if (!(status & BIT(31)))
+		return 0;
+	src = ioread32(ocp->base + CARD_COUNTER(i));
+	if (src >= ARRAY_SIZE(measurements))
+		return -EIO;
+	return sysfs_emit(buf, "%u\n", ocp_frequency(ocp, src, status));
+}
+
+static u64 ocp_gen_time(void __iomem *reg)
+{
+	return (u64)ioread32(reg + 4) * NSEC_PER_SEC + ioread32(reg);
+}
+
+static ssize_t gen_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ocp_platform *ocp = dev_get_drvdata(dev);
+	unsigned int i = container_of(attr, struct ocp_channel_attr, attr)->index;
+	void __iomem *reg = ocp->base + PAGE_GEN(i);
+	const char *name = attr->attr.name;
+	u64 period, width;
+
+	guard(spinlock_irqsave)(&ocp->lock);
+	if (!ocp_ready(ocp))
+		return -EIO;
+	if (!strcmp(name, "running"))
+		return sysfs_emit(buf, "%u\n", (ioread32(reg) & 1) &&
+				  !(ioread32(reg + 4) & 3));
+	if (!strcmp(name, "polarity"))
+		return sysfs_emit(buf, "%u\n", ioread32(reg + 8) & 1);
+	if (!strcmp(name, "start"))
+		return sysfs_emit(buf, "%u.%09u\n", ioread32(reg + 0x44),
+				  ioread32(reg + 0x40));
+	period = ocp_gen_time(reg + 0x50);
+	if (!strcmp(name, "period"))
+		return sysfs_emit(buf, "%llu\n", period);
+	if (!period)
+		return -ENODATA;
+	width = ocp_gen_time(reg + 0x48);
+	return sysfs_emit(buf, "%llu\n", mul_u64_u64_div_u64(width, 100, period));
+}
+
+#define OCP_RO(_type, _name, _n) \
+	(((struct ocp_channel_attr) { \
+		.attr = __ATTR(_name, 0444, _type##_show, NULL), \
+		.index = (_n) - 1, \
+	}).attr.attr)
+
+#define OCP_CHANNEL_GROUPS(_n) \
+	static const struct attribute_group freq##_n = { \
+		.name = "freq" #_n, \
+		.attrs = (struct attribute *[]) { \
+			&OCP_RO(freq, seconds, _n), \
+			&OCP_RO(freq, frequency, _n), NULL, \
+		}, \
+	}; \
+	static const struct attribute_group gen##_n = { \
+		.name = "gen" #_n, \
+		.attrs = (struct attribute *[]) { \
+			&OCP_RO(gen, running, _n), \
+			&OCP_RO(gen, polarity, _n), \
+			&OCP_RO(gen, start, _n), \
+			&OCP_RO(gen, period, _n), \
+			&OCP_RO(gen, duty, _n), NULL, \
+		}, \
+	}
+
+OCP_CHANNEL_GROUPS(1);
+OCP_CHANNEL_GROUPS(2);
+OCP_CHANNEL_GROUPS(3);
+OCP_CHANNEL_GROUPS(4);
+
+static const struct attribute_group *timecard_groups[] = {
+	&timecard_group,
+	&freq1, &freq2, &freq3, &freq4,
+	&gen1, &gen2, &gen3, &gen4,
+	NULL,
+};
 
 static const struct of_device_id ocp_of_match[] = {
 	{ .compatible = "jclark,de25-ocp" },
