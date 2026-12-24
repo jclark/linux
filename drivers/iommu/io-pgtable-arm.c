@@ -18,6 +18,9 @@
 #include <linux/dma-mapping.h>
 
 #include <asm/barrier.h>
+#ifdef CONFIG_ARM64
+#include <asm/cacheflush.h>
+#endif
 
 #include "io-pgtable-arm.h"
 #include "iommu-pages.h"
@@ -295,6 +298,20 @@ static void __arm_lpae_cfg_free(void *pages, size_t size,
 	cfg->free(cookie, pages, size);
 }
 
+/* The DMA API does no cache maintenance for a coherent walker. */
+static void arm_lpae_clean(void *addr, size_t size)
+{
+#ifdef CONFIG_ARM64
+	dcache_clean_poc((unsigned long)addr, (unsigned long)addr + size);
+#endif
+}
+
+static bool arm_lpae_must_sync(struct io_pgtable_cfg *cfg)
+{
+	return !cfg->coherent_walk ||
+	       (cfg->quirks & IO_PGTABLE_QUIRK_ARM_CLEAN_WALK);
+}
+
 static void *__arm_lpae_alloc_pages(size_t size, gfp_t gfp,
 				    struct io_pgtable_cfg *cfg,
 				    void *cookie)
@@ -324,6 +341,8 @@ static void *__arm_lpae_alloc_pages(size_t size, gfp_t gfp,
 			iommu_free_pages(pages);
 			return NULL;
 		}
+	} else if (cfg->quirks & IO_PGTABLE_QUIRK_ARM_CLEAN_WALK) {
+		arm_lpae_clean(pages, size);
 	}
 
 	return pages;
@@ -350,6 +369,11 @@ static void __arm_lpae_free_pages(void *pages, size_t size,
 static void __arm_lpae_sync_pte(arm_lpae_iopte *ptep, int num_entries,
 				struct io_pgtable_cfg *cfg)
 {
+	if (cfg->quirks & IO_PGTABLE_QUIRK_ARM_CLEAN_WALK) {
+		arm_lpae_clean(ptep, sizeof(*ptep) * num_entries);
+		return;
+	}
+
 	dma_sync_single_for_device(cfg->iommu_dev, __arm_lpae_dma_addr(ptep),
 				   sizeof(*ptep) * num_entries, DMA_TO_DEVICE);
 }
@@ -359,7 +383,7 @@ static void __arm_lpae_clear_pte(arm_lpae_iopte *ptep, struct io_pgtable_cfg *cf
 	for (int i = 0; i < num_entries; i++)
 		ptep[i] = 0;
 
-	if (!cfg->coherent_walk && num_entries)
+	if (arm_lpae_must_sync(cfg) && num_entries)
 		__arm_lpae_sync_pte(ptep, num_entries, cfg);
 }
 
@@ -385,7 +409,7 @@ static void __arm_lpae_init_pte(struct arm_lpae_io_pgtable *data,
 	for (i = 0; i < num_entries; i++)
 		ptep[i] = pte | paddr_to_iopte(paddr + i * sz, data);
 
-	if (!cfg->coherent_walk)
+	if (arm_lpae_must_sync(cfg))
 		__arm_lpae_sync_pte(ptep, num_entries, cfg);
 }
 
@@ -442,7 +466,7 @@ static arm_lpae_iopte arm_lpae_install_table(arm_lpae_iopte *table,
 
 	old = cmpxchg64_relaxed(ptep, curr, new);
 
-	if (cfg->coherent_walk || (old & ARM_LPAE_PTE_SW_SYNC))
+	if (!arm_lpae_must_sync(cfg) || (old & ARM_LPAE_PTE_SW_SYNC))
 		return old;
 
 	/* Even if it's not ours, there's no point waiting; just kick it */
@@ -493,7 +517,7 @@ static int __arm_lpae_map(struct arm_lpae_io_pgtable *data, unsigned long iova,
 		pte = arm_lpae_install_table(cptep, ptep, 0, data);
 		if (pte)
 			__arm_lpae_free_pages(cptep, tblsz, cfg, data->iop.cookie);
-	} else if (!cfg->coherent_walk && !(pte & ARM_LPAE_PTE_SW_SYNC)) {
+	} else if (arm_lpae_must_sync(cfg) && !(pte & ARM_LPAE_PTE_SW_SYNC)) {
 		__arm_lpae_sync_pte(ptep, 1, cfg);
 	}
 
@@ -1001,7 +1025,8 @@ arm_64_lpae_alloc_pgtable_s1(struct io_pgtable_cfg *cfg, void *cookie)
 			    IO_PGTABLE_QUIRK_ARM_TTBR1 |
 			    IO_PGTABLE_QUIRK_ARM_OUTER_WBWA |
 			    IO_PGTABLE_QUIRK_ARM_HD |
-			    IO_PGTABLE_QUIRK_NO_WARN))
+			    IO_PGTABLE_QUIRK_NO_WARN |
+			    IO_PGTABLE_QUIRK_ARM_CLEAN_WALK))
 		return NULL;
 
 	data = arm_lpae_alloc_pgtable(cfg);
@@ -1103,7 +1128,8 @@ arm_64_lpae_alloc_pgtable_s2(struct io_pgtable_cfg *cfg, void *cookie)
 	typeof(&cfg->arm_lpae_s2_cfg.vtcr) vtcr = &cfg->arm_lpae_s2_cfg.vtcr;
 
 	if (cfg->quirks & ~(IO_PGTABLE_QUIRK_ARM_S2FWB |
-			    IO_PGTABLE_QUIRK_NO_WARN))
+			    IO_PGTABLE_QUIRK_NO_WARN |
+			    IO_PGTABLE_QUIRK_ARM_CLEAN_WALK))
 		return NULL;
 
 	data = arm_lpae_alloc_pgtable(cfg);
