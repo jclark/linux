@@ -4697,6 +4697,16 @@ static int arm_smmu_def_domain_type(struct device *dev)
 			return IOMMU_DOMAIN_IDENTITY;
 	}
 
+	/*
+	 * On Agilex 5 the table walker gets old data for some cache lines, and
+	 * SD card transfers fail with translation faults. Bypassed transactions
+	 * do not snoop the CPU caches, so leave a device tree that has the SD
+	 * host as coherent alone.
+	 */
+	if (of_device_is_compatible(dev->of_node, "altr,agilex5-sd6hc") &&
+	    !of_dma_is_coherent(dev->of_node))
+		return IOMMU_DOMAIN_IDENTITY;
+
 	return 0;
 }
 
