@@ -387,7 +387,6 @@
 			reg = <0x10808000 0x1000>;
 			clocks = <&clkmgr AGILEX5_SDMCLK>, <&clkmgr AGILEX5_L4_MP_CLK>;
 			clock-names = "ciu", "biu";
-			dma-coherent;
 			interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_HIGH>;
 			iommus = <&smmu 5>;
 			resets = <&rst SDMMC_RESET>, <&rst COMBOPHY_RESET>,
