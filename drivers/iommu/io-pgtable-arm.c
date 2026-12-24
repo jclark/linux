@@ -11,6 +11,7 @@
 
 #include <linux/atomic.h>
 #include <linux/bitops.h>
+#include <linux/cacheflush.h>
 #include <linux/io-pgtable.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -18,9 +19,6 @@
 #include <linux/dma-mapping.h>
 
 #include <asm/barrier.h>
-#ifdef CONFIG_ARM64
-#include <asm/cacheflush.h>
-#endif
 
 #include "io-pgtable-arm.h"
 #include "iommu-pages.h"
