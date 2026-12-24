@@ -3202,6 +3202,9 @@ static int arm_smmu_domain_finalise(struct arm_smmu_domain *smmu_domain,
 		.iommu_dev	= smmu->dev,
 	};
 
+	if (smmu->options & ARM_SMMU_OPT_CLEAN_WALK)
+		pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_CLEAN_WALK;
+
 	switch (smmu_domain->stage) {
 	case ARM_SMMU_DOMAIN_S1: {
 		unsigned long ias = (smmu->features &
@@ -5920,6 +5923,13 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev,
 
 	if (of_dma_is_coherent(dev->of_node))
 		smmu->features |= ARM_SMMU_FEAT_COHERENCY;
+
+	/*
+	 * The SMMU on Agilex 5 is coherent, but for some cache lines the table
+	 * walker keeps getting old data while a CPU cache holds the new.
+	 */
+	if (of_machine_is_compatible("intel,socfpga-agilex5"))
+		smmu->options |= ARM_SMMU_OPT_CLEAN_WALK;
 
 	if (of_device_is_compatible(dev->of_node, "nvidia,tegra264-smmu")) {
 		tegra_cmdqv_dt_probe(dev->of_node, smmu);

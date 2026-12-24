@@ -1008,6 +1008,8 @@ struct arm_smmu_device {
  */
 #define ARM_SMMU_OPT_FULL_CONT_RANGE_INV (1 << 6)
 #define ARM_SMMU_OPT_KDUMP_ADOPT	(1 << 7)
+/* Table walks can miss data that is dirty in the CPU caches */
+#define ARM_SMMU_OPT_CLEAN_WALK		(1 << 8)
 	u32				options;
 
 	struct arm_smmu_cmdq		cmdq;
