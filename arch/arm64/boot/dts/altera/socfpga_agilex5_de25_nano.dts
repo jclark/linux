@@ -65,6 +65,23 @@
 	clock-frequency = <25000000>;
 };
 
+&qspi {
+	/* The boot loader enables this if the HPS has access to the flash */
+	status = "disabled";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <100000000>;
+		m25p,fast-read;
+		cdns,read-delay = <2>;
+		cdns,tshsl-ns = <50>;
+		cdns,tsd2d-ns = <50>;
+		cdns,tchsh-ns = <4>;
+		cdns,tslch-ns = <4>;
+	};
+};
+
 &sdmmc {
 	bus-width = <4>;
 	cap-sd-highspeed;
