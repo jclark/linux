@@ -142,6 +142,11 @@ static inline bool ptp_clock_freerun(struct ptp_clock *ptp)
 
 extern const struct class ptp_class;
 
+int ptp_extts_request_locked(struct ptp_clock *ptp,
+			     struct ptp_clock_request *req, bool on);
+int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
+		     bool on);
+
 /*
  * see ptp_chardev.c
  */
