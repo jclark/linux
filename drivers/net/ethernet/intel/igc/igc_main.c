@@ -5564,28 +5564,50 @@ igc_features_check(struct sk_buff *skb, struct net_device *dev,
 	return features;
 }
 
-static void igc_tsync_interrupt(struct igc_adapter *adapter)
+static void igc_aux_event(struct igc_adapter *adapter, int unit)
+{
+	struct igc_aux *aux = &adapter->aux[unit];
+	struct igc_hw *hw = &adapter->hw;
+	struct ptp_clock_event event;
+	u32 lo, hi;
+
+	lo = rd32(unit ? IGC_AUXSTMPL1 : IGC_AUXSTMPL0);
+	hi = rd32(unit ? IGC_AUXSTMPH1 : IGC_AUXSTMPH0);
+	if (!aux->enabled)
+		return;
+
+	event.type = PTP_CLOCK_EXTTS;
+	event.index = aux->channel;
+	event.timestamp = (u64)hi * NSEC_PER_SEC + (lo & GENMASK(29, 0));
+	ptp_clock_event(adapter->ptp_clock, &event);
+}
+
+/* TSICR clears on read. Service both latches under the same lock as
+ * assignment changes, even when draining a unit before reusing it.
+ */
+bool igc_read_tsync(struct igc_adapter *adapter)
 {
 	struct igc_hw *hw = &adapter->hw;
-	u32 tsauxc, sec, nsec, tsicr;
-	struct ptp_clock_event event;
 	struct timespec64 ts;
+	u32 tsauxc, tsicr;
 
+	lockdep_assert_held(&adapter->tmreg_lock);
 	tsicr = rd32(IGC_TSICR);
+	if (tsicr == ~0U)
+		return false;
 
-	if (tsicr & IGC_TSICR_SYS_WRAP) {
-		event.type = PTP_CLOCK_PPS;
-		if (adapter->ptp_caps.pps)
-			ptp_clock_event(adapter->ptp_clock, &event);
+	if ((tsicr & IGC_TSICR_SYS_WRAP) && adapter->ptp_caps.pps) {
+		struct ptp_clock_event event = { .type = PTP_CLOCK_PPS };
+
+		ptp_clock_event(adapter->ptp_clock, &event);
 	}
 
-	if (tsicr & IGC_TSICR_TXTS) {
-		/* retrieve hardware timestamp */
-		igc_ptp_tx_tstamp_event(adapter);
-	}
+	if (tsicr & IGC_TSICR_AUTT0)
+		igc_aux_event(adapter, 0);
+	if (tsicr & IGC_TSICR_AUTT1)
+		igc_aux_event(adapter, 1);
 
 	if (tsicr & IGC_TSICR_TT0) {
-		spin_lock(&adapter->tmreg_lock);
 		ts = timespec64_add(adapter->perout[0].start,
 				    adapter->perout[0].period);
 		wr32(IGC_TRGTTIML0, ts.tv_nsec | IGC_TT_IO_TIMER_SEL_SYSTIM0);
@@ -5594,11 +5616,9 @@ static void igc_tsync_interrupt(struct igc_adapter *adapter)
 		tsauxc |= IGC_TSAUXC_EN_TT0;
 		wr32(IGC_TSAUXC, tsauxc);
 		adapter->perout[0].start = ts;
-		spin_unlock(&adapter->tmreg_lock);
 	}
 
 	if (tsicr & IGC_TSICR_TT1) {
-		spin_lock(&adapter->tmreg_lock);
 		ts = timespec64_add(adapter->perout[1].start,
 				    adapter->perout[1].period);
 		wr32(IGC_TRGTTIML1, ts.tv_nsec | IGC_TT_IO_TIMER_SEL_SYSTIM0);
@@ -5607,26 +5627,22 @@ static void igc_tsync_interrupt(struct igc_adapter *adapter)
 		tsauxc |= IGC_TSAUXC_EN_TT1;
 		wr32(IGC_TSAUXC, tsauxc);
 		adapter->perout[1].start = ts;
-		spin_unlock(&adapter->tmreg_lock);
 	}
 
-	if (tsicr & IGC_TSICR_AUTT0) {
-		nsec = rd32(IGC_AUXSTMPL0);
-		sec  = rd32(IGC_AUXSTMPH0);
-		event.type = PTP_CLOCK_EXTTS;
-		event.index = 0;
-		event.timestamp = sec * NSEC_PER_SEC + nsec;
-		ptp_clock_event(adapter->ptp_clock, &event);
-	}
+	/* TX completion takes ptp_tx_lock outside tmreg_lock. */
+	return tsicr & IGC_TSICR_TXTS;
+}
 
-	if (tsicr & IGC_TSICR_AUTT1) {
-		nsec = rd32(IGC_AUXSTMPL1);
-		sec  = rd32(IGC_AUXSTMPH1);
-		event.type = PTP_CLOCK_EXTTS;
-		event.index = 1;
-		event.timestamp = sec * NSEC_PER_SEC + nsec;
-		ptp_clock_event(adapter->ptp_clock, &event);
-	}
+static void igc_tsync_interrupt(struct igc_adapter *adapter)
+{
+	bool tx;
+
+	spin_lock(&adapter->tmreg_lock);
+	tx = igc_read_tsync(adapter);
+	spin_unlock(&adapter->tmreg_lock);
+
+	if (tx)
+		igc_ptp_tx_tstamp_event(adapter);
 }
 
 /**
