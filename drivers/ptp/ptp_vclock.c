@@ -58,6 +58,26 @@ static int ptp_vclock_sample(struct ptp_vclock *vclock)
 	return err;
 }
 
+/* The caller must keep the vclock alive throughout conversion. The
+ * captured timestamp must be in the same domain as the parent sample.
+ */
+bool ptp_vclock_convert(struct ptp_vclock *vclock, u64 cycles, u64 *ns)
+{
+	struct timecounter *tc = &vclock->tc;
+
+	guard(spinlock_irqsave)(&vclock->tc_lock);
+
+	/* The parent supplies full nanoseconds. Reject samples outside
+	 * the unambiguous range before cyc2time masks the difference.
+	 */
+	if (cycles - tc->cycle_last > tc->cc->mask / 2 &&
+	    tc->cycle_last - cycles > tc->cc->mask / 2)
+		return false;
+
+	*ns = timecounter_cyc2time(tc, cycles);
+	return *ns <= KTIME_MAX;
+}
+
 static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
@@ -71,6 +91,8 @@ static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
 	if (!err) {
+		guard(spinlock_irqsave)(&vclock->tc_lock);
+
 		timecounter_read(&vclock->tc);
 		vclock->cc.mult = PTP_VCLOCK_CC_MULT + adj;
 	}
@@ -85,7 +107,8 @@ static int ptp_vclock_adjtime(struct ptp_clock_info *ptp, s64 delta)
 
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
-	timecounter_adjtime(&vclock->tc, delta);
+	scoped_guard(spinlock_irqsave, &vclock->tc_lock)
+		timecounter_adjtime(&vclock->tc, delta);
 	mutex_unlock(&vclock->lock);
 
 	return 0;
@@ -100,8 +123,13 @@ static int ptp_vclock_gettime(struct ptp_clock_info *ptp,
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
-	if (!err)
-		*ts = ns_to_timespec64(timecounter_read(&vclock->tc));
+	if (!err) {
+		u64 ns;
+
+		scoped_guard(spinlock_irqsave, &vclock->tc_lock)
+			ns = timecounter_read(&vclock->tc);
+		*ts = ns_to_timespec64(ns);
+	}
 	mutex_unlock(&vclock->lock);
 
 	return err;
@@ -139,8 +167,11 @@ static int ptp_vclock_settime(struct ptp_clock_info *ptp,
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
-	if (!err)
+	if (!err) {
+		guard(spinlock_irqsave)(&vclock->tc_lock);
+
 		timecounter_init(&vclock->tc, &vclock->cc, ns);
+	}
 	mutex_unlock(&vclock->lock);
 
 	return err;
@@ -247,6 +278,7 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 	INIT_HLIST_NODE(&vclock->vclock_hash_node);
 
 	mutex_init(&vclock->lock);
+	spin_lock_init(&vclock->tc_lock);
 
 	err = ptp_vclock_sample(vclock);
 	if (err)
