@@ -254,6 +254,10 @@ static void igc_configure_aux(struct igc_adapter *igc, int unit)
 
 	if (aux->enabled) {
 		igc_pin_extts(igc, unit, aux->pin);
+		if (igc->ptp_caps.enable_extts_cycles)
+			wr32(unit ? IGC_AUXSTMPL1 : IGC_AUXSTMPL0,
+			     aux->cycles ? IGC_AUX_IO_TIMER_SEL_SYSTIM1 :
+					   IGC_AUX_IO_TIMER_SEL_SYSTIM0);
 		tsauxc |= enable;
 		tsim |= cause;
 	} else {
@@ -262,11 +266,14 @@ static void igc_configure_aux(struct igc_adapter *igc, int unit)
 	}
 	wr32(IGC_TSAUXC, tsauxc);
 	wr32(IGC_TSIM, tsim);
+	if (!aux->enabled && aux->cycles)
+		wr32(unit ? IGC_AUXSTMPL1 : IGC_AUXSTMPL0,
+		     IGC_AUX_IO_TIMER_SEL_SYSTIM0);
 	wrfl();
 }
 
 static int igc_extts(struct ptp_clock_info *ptp, struct ptp_extts_request *req,
-		     bool on)
+		     bool on, bool cycles)
 {
 	struct igc_adapter *igc = container_of(ptp, struct igc_adapter,
 					       ptp_caps);
@@ -293,7 +300,7 @@ static int igc_extts(struct ptp_clock_info *ptp, struct ptp_extts_request *req,
 				free_unit = i;
 			continue;
 		}
-		if (aux->channel == req->index) {
+		if (aux->channel == req->index && aux->cycles == cycles) {
 			aux->enabled = on;
 			igc_configure_aux(igc, i);
 			goto out;
@@ -308,12 +315,13 @@ static int igc_extts(struct ptp_clock_info *ptp, struct ptp_extts_request *req,
 	}
 
 	/* Capture is off. Drain any interrupt left by the previous owner
-	 * before publishing the new channel.
+	 * before publishing the new channel and time domain.
 	 */
 	tx = igc_read_tsync(igc);
 	aux = &igc->aux[free_unit];
 	aux->channel = req->index;
 	aux->pin = pin;
+	aux->cycles = cycles;
 	aux->enabled = true;
 	igc_configure_aux(igc, free_unit);
 out:
@@ -321,6 +329,12 @@ out:
 	if (tx)
 		igc_ptp_tx_tstamp_event(igc);
 	return err;
+}
+
+static int igc_aux_cycles(struct ptp_clock_info *ptp,
+			  struct ptp_extts_request *req, int on)
+{
+	return igc_extts(ptp, req, on, true);
 }
 
 static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
@@ -337,7 +351,7 @@ static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_EXTTS:
-		return igc_extts(ptp, &rq->extts, on);
+		return igc_extts(ptp, &rq->extts, on, false);
 
 	case PTP_CLK_REQ_PEROUT:
 		if (on) {
@@ -1235,6 +1249,9 @@ void igc_ptp_init(struct igc_adapter *adapter)
 		adapter->ptp_caps.getcyclesx64 = igc_ptp_getcyclesx64;
 		adapter->ptp_caps.settime64 = igc_ptp_settime_i225;
 		adapter->ptp_caps.enable = igc_ptp_feature_enable_i225;
+		if (hw->device_id == IGC_DEV_ID_I226_LM &&
+		    hw->revision_id == 0x04)
+			adapter->ptp_caps.enable_extts_cycles = igc_aux_cycles;
 		adapter->ptp_caps.pps = 1;
 		adapter->ptp_caps.pin_config = adapter->sdp_config;
 		adapter->ptp_caps.n_ext_ts = IGC_N_EXTTS;
