@@ -181,8 +181,11 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS,
 			  &parent->pincfg_mux) {
-		if (ptp == parent)
+		if (ptp == parent) {
+			if (ptp->has_cycles)
+				return phc_request(ptp, req, on);
 			return ptp_extts_request_locked(ptp, req, on);
+		}
 		if (READ_ONCE(ptp->defunct))
 			return -ENODEV;
 		if (on && parent->extts[req->extts.index].cleanup) {
