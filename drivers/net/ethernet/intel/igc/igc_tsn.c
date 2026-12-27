@@ -461,7 +461,10 @@ static int igc_tsn_enable_offload(struct igc_adapter *adapter)
 	u32 frag_size_mult;
 	int i;
 
-	wr32(IGC_TSAUXC, 0);
+	/* Keep the external inputs restored by igc_ptp_reset(). */
+	scoped_guard(spinlock_irqsave, &adapter->tmreg_lock)
+		wr32(IGC_TSAUXC, rd32(IGC_TSAUXC) &
+		     (IGC_TSAUXC_EN_TS0 | IGC_TSAUXC_EN_TS1));
 	wr32(IGC_DTXMXPKTSZ, IGC_DTXMXPKTSZ_TSN);
 	wr32(IGC_TXPBS, IGC_TXPBSIZE_TSN);
 
