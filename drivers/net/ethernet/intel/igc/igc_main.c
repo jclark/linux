@@ -5576,7 +5576,7 @@ static void igc_aux_event(struct igc_adapter *adapter, int unit)
 	if (!aux->enabled)
 		return;
 
-	event.type = PTP_CLOCK_EXTTS;
+	event.type = aux->cycles ? PTP_CLOCK_EXTTS_CYCLES : PTP_CLOCK_EXTTS;
 	event.index = aux->channel;
 	event.timestamp = (u64)hi * NSEC_PER_SEC + (lo & GENMASK(29, 0));
 	ptp_clock_event(adapter->ptp_clock, &event);
