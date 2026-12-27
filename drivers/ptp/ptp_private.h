@@ -146,6 +146,7 @@ int ptp_extts_request_locked(struct ptp_clock *ptp,
 			     struct ptp_clock_request *req, bool on);
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		     bool on);
+void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
 
 /*
  * see ptp_chardev.c
