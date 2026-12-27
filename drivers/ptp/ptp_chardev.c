@@ -32,7 +32,11 @@ static int ptp_disable_pinfunc(struct ptp_clock *ptp,
 	case PTP_PF_EXTTS:
 		rq.type = PTP_CLK_REQ_EXTTS;
 		rq.extts.index = chan;
-		err = ptp_extts_request_locked(ptp, &rq, false);
+		if (chan >= ops->n_ext_ts)
+			return -EINVAL;
+		if (ptp_extts_tracked(ptp, chan))
+			return ptp_extts_request_locked(ptp, &rq, false);
+		ops->enable(ops, &rq, 0);
 		break;
 	case PTP_PF_PEROUT:
 		rq.type = PTP_CLK_REQ_PEROUT;
@@ -74,6 +78,7 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	struct ptp_clock_info *info = ptp->info;
 	struct ptp_pin_desc *pin1 = NULL, *pin2 = &info->pin_config[pin];
 	unsigned int i;
+	int err;
 
 	/* Check to see if any other pin previously had this function. */
 	for (i = 0; i < info->n_pins; i++) {
@@ -106,6 +111,9 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 		return -EINVAL;
 	}
 
+	if (ptp_extts_busy(ptp, pin1) || ptp_extts_busy(ptp, pin2))
+		return -EBUSY;
+
 	if (info->verify(info, pin, func, chan)) {
 		pr_err("driver cannot use function %u and channel %u on pin %u\n",
 		       func, chan, pin);
@@ -116,7 +124,9 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	 * channel.
 	 */
 	if (pin1) {
-		ptp_disable_pinfunc(ptp, func, chan);
+		err = ptp_disable_pinfunc(ptp, func, chan);
+		if (err && func == PTP_PF_EXTTS)
+			return err;
 		pin1->func = PTP_PF_NONE;
 		pin1->chan = 0;
 	}
@@ -124,7 +134,14 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	/* Disable whatever function was previously assigned to the requested
 	 * pin.
 	 */
-	ptp_disable_pinfunc(ptp, pin2->func, pin2->chan);
+	err = ptp_disable_pinfunc(ptp, pin2->func, pin2->chan);
+	if (err && pin2->func == PTP_PF_EXTTS) {
+		if (pin1) {
+			pin1->func = func;
+			pin1->chan = chan;
+		}
+		return err;
+	}
 	pin2->func = func;
 	pin2->chan = chan;
 
