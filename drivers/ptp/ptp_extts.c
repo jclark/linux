@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* External timestamp configuration. */
+/* Sharing external timestamp inputs between a PHC and its virtual clocks. */
 
 #include <linux/slab.h>
 
@@ -30,19 +30,34 @@ int ptp_extts_init(struct ptp_clock *ptp)
 int ptp_extts_request_locked(struct ptp_clock *ptp,
 			     struct ptp_clock_request *req, bool on)
 {
+	unsigned int flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
 	struct ptp_clock_info *info = ptp->info;
-	unsigned int index = req->extts.index;
+	struct ptp_extts_channel *ch;
 	int err;
 
 	lockdep_assert_held(&ptp->pincfg_mux);
-	err = info->enable(info, req, on);
-	if (!err && ptp->extts && index < info->n_ext_ts) {
-		struct ptp_extts_channel *ch = &ptp->extts[index];
+	if (!ptp->extts)
+		return info->enable(info, req, on);
 
-		ch->phc = on;
-		ch->flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
+	ch = &ptp->extts[req->extts.index];
+	if (on && !hlist_empty(&ch->users) && flags != ch->flags)
+		return -EBUSY;
+
+	if (hlist_empty(&ch->users)) {
+		/* Preserve repeated requests, including explicit disables. */
+		err = info->enable(info, req, on);
+		if (err)
+			return err;
+		if (on)
+			ch->flags = flags;
+		WRITE_ONCE(ch->mute, false);
+	} else {
+		WRITE_ONCE(ch->mute, !on);
+		if (!on && ch->phc)
+			synchronize_rcu();
 	}
-	return err;
+	ch->phc = on;
+	return 0;
 }
 
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
@@ -50,6 +65,19 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 {
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &ptp->pincfg_mux)
 		return ptp_extts_request_locked(ptp, req, on);
+}
+
+bool ptp_extts_busy(struct ptp_clock *ptp, struct ptp_pin_desc *pin)
+{
+	return ptp->extts && pin && pin->func == PTP_PF_EXTTS &&
+	       pin->chan < ptp->info->n_ext_ts &&
+	       !hlist_empty(&ptp->extts[pin->chan].users);
+}
+
+bool ptp_extts_tracked(struct ptp_clock *ptp, unsigned int index)
+{
+	return ptp->extts && (ptp->extts[index].phc ||
+			      ptp->extts[index].mute);
 }
 
 void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
