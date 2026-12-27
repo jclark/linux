@@ -459,6 +459,11 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 	/* Create a posix clock and link it to the device. */
 	err = posix_clock_register(&ptp->clock, &ptp->dev);
 	if (err) {
+		if (ptp->is_virtual_clock) {
+			WRITE_ONCE(ptp->defunct, 1);
+			ptp_extts_unregister(ptp);
+		}
+
 		if (ptp->pps_source)
 			pps_unregister_source(ptp->pps_source);
 
@@ -559,9 +564,12 @@ void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 	struct timestamp_event_queue *tsevq;
 	unsigned long flags;
 
+	if ((unsigned int)event->index >= PTP_MAX_CHANNELS)
+		return;
+
 	spin_lock_irqsave(&ptp->tsevqs_lock, flags);
 	list_for_each_entry(tsevq, &ptp->tsevqs, qlist) {
-		if (test_bit((unsigned int)event->index, tsevq->mask))
+		if (test_bit(event->index, tsevq->mask))
 			enqueue_external_timestamp(tsevq, event);
 	}
 	spin_unlock_irqrestore(&ptp->tsevqs_lock, flags);
