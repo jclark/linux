@@ -91,7 +91,7 @@
 #define  NSE_CAPTURE_EN			BIT(13)
 #define  NSE_INIT			BIT(12)
 #define  NSE_CPU_FRAMESYNC		BIT(5)
-#define  NSE_SYNC1_FRAMESYNC		BIT(3)
+#define  NSE_SYNC0_FRAMESYNC		BIT(2)
 #define  NSE_FRAMESYNC_MASK		GENMASK(5, 2)
 #define  NSE_PEROUT_EN			BIT(1)
 #define  NSE_ONESHOT_EN			BIT(0)
@@ -229,7 +229,7 @@ static int bcm_ptp_framesync_ts(struct bcm_ptp_private *priv,
 	ctrl = bcm_ptp_framesync_disable(phydev, orig_ctrl);
 
 	/* the CPU framesync would replace an unread external timestamp */
-	if ((orig_ctrl & NSE_SYNC1_FRAMESYNC) &&
+	if ((orig_ctrl & NSE_SYNC0_FRAMESYNC) &&
 	    (bcm_phy_read_exp(phydev, INTR_STATUS) & INTC_FSYNC)) {
 		bcm_ptp_get_framesync_ts(phydev, &extts);
 		event.timestamp = timespec64_to_ns(&extts);
@@ -545,7 +545,7 @@ static int bcm_ptp_cancel_func(struct bcm_ptp_private *priv)
 	if (active) {
 		priv->pin_active = false;
 
-		priv->nse_ctrl &= ~(NSE_SYNC_OUT_MASK | NSE_SYNC1_FRAMESYNC |
+		priv->nse_ctrl &= ~(NSE_SYNC_OUT_MASK | NSE_SYNC0_FRAMESYNC |
 				    NSE_CAPTURE_EN);
 		bcm_phy_write_exp(priv->phydev, NSE_CTRL, priv->nse_ctrl);
 	}
@@ -699,7 +699,7 @@ static int bcm_ptp_extts(struct bcm_ptp_private *priv, int on)
 
 	bcm_ptp_framesync_disable(phydev, priv->nse_ctrl);
 
-	priv->nse_ctrl |= NSE_SYNC1_FRAMESYNC | NSE_CAPTURE_EN;
+	priv->nse_ctrl |= NSE_SYNC0_FRAMESYNC | NSE_CAPTURE_EN;
 
 	bcm_ptp_framesync_restore(phydev, priv->nse_ctrl);
 
