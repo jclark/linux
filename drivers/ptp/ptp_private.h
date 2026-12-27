@@ -97,6 +97,7 @@ struct ptp_vclock {
 	/* Owned by the auxiliary worker. */
 	unsigned long retry_delay;
 	unsigned long refresh_deadline;
+	struct ptp_extts_user extts[];
 };
 
 /*
@@ -154,6 +155,7 @@ static inline bool ptp_clock_freerun(struct ptp_clock *ptp)
 extern const struct class ptp_class;
 
 int ptp_extts_init(struct ptp_clock *ptp);
+void ptp_extts_unregister(struct ptp_clock *child);
 bool ptp_extts_busy(struct ptp_clock *ptp, struct ptp_pin_desc *pin);
 bool ptp_extts_tracked(struct ptp_clock *ptp, unsigned int index);
 int ptp_extts_request_locked(struct ptp_clock *ptp,
