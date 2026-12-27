@@ -218,6 +218,7 @@ static void ptp_clock_release(struct device *dev)
 	unsigned long flags;
 
 	ptp_cleanup_pin_groups(ptp);
+	kfree(ptp->extts);
 	kfree(ptp->vclock_index);
 	mutex_destroy(&ptp->pincfg_mux);
 	mutex_destroy(&ptp->n_vclocks_mux);
@@ -416,6 +417,9 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 			err = -ENOMEM;
 			goto no_mem_for_vclocks;
 		}
+		err = ptp_extts_init(ptp);
+		if (err)
+			goto no_pin_groups;
 	}
 
 	err = ptp_populate_pin_groups(ptp);
@@ -479,6 +483,7 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 no_pps:
 	ptp_cleanup_pin_groups(ptp);
 no_pin_groups:
+	kfree(ptp->extts);
 	kfree(ptp->vclock_index);
 no_mem_for_vclocks:
 	if (ptp->kworker)
