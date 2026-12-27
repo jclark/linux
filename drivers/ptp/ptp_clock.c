@@ -459,6 +459,8 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 	/* Create a posix clock and link it to the device. */
 	err = posix_clock_register(&ptp->clock, &ptp->dev);
 	if (err) {
+		if (ptp->is_virtual_clock)
+			ptp_extts_unregister(ptp);
 		if (ptp->pps_source)
 			pps_unregister_source(ptp->pps_source);
 
@@ -554,11 +556,26 @@ int ptp_clock_unregister(struct ptp_clock *ptp)
 }
 EXPORT_SYMBOL(ptp_clock_unregister);
 
-void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
+void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 {
 	struct timestamp_event_queue *tsevq;
-	struct pps_event_time evt;
 	unsigned long flags;
+
+	if ((unsigned int)event->index >= PTP_MAX_CHANNELS)
+		return;
+
+	spin_lock_irqsave(&ptp->tsevqs_lock, flags);
+	list_for_each_entry(tsevq, &ptp->tsevqs, qlist) {
+		if (test_bit(event->index, tsevq->mask))
+			enqueue_external_timestamp(tsevq, event);
+	}
+	spin_unlock_irqrestore(&ptp->tsevqs_lock, flags);
+	wake_up_interruptible(&ptp->tsev_wq);
+}
+
+void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
+{
+	struct pps_event_time evt;
 
 	switch (event->type) {
 
@@ -566,15 +583,14 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 		break;
 
 	case PTP_CLOCK_EXTTS:
-	case PTP_CLOCK_EXTOFF:
-		/* Enqueue timestamp on selected queues */
-		spin_lock_irqsave(&ptp->tsevqs_lock, flags);
-		list_for_each_entry(tsevq, &ptp->tsevqs, qlist) {
-			if (test_bit((unsigned int)event->index, tsevq->mask))
-				enqueue_external_timestamp(tsevq, event);
+		if (ptp->extts &&
+		    (unsigned int)event->index < ptp->info->n_ext_ts) {
+			ptp_extts_event(ptp, event);
+			break;
 		}
-		spin_unlock_irqrestore(&ptp->tsevqs_lock, flags);
-		wake_up_interruptible(&ptp->tsev_wq);
+		fallthrough;
+	case PTP_CLOCK_EXTOFF:
+		ptp_queue_event(ptp, event);
 		break;
 
 	case PTP_CLOCK_PPS:

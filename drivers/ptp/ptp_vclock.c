@@ -264,6 +264,11 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 
 	vclock->pclock = pclock;
 	vclock->info = ptp_vclock_info;
+	if (pclock->extts) {
+		vclock->info.n_ext_ts = pclock->info->n_ext_ts;
+		vclock->info.supported_extts_flags =
+			pclock->info->supported_extts_flags;
+	}
 	if (pclock->info->getcyclesx64)
 		vclock->info.gettimex64 = ptp_vclock_gettimex;
 	else
@@ -307,6 +312,7 @@ free_vclock:
 
 void ptp_vclock_unregister(struct ptp_vclock *vclock)
 {
+	ptp_extts_unregister(vclock->clock);
 	ptp_vclock_hash_del(vclock);
 
 	ptp_clock_unregister(vclock->clock);

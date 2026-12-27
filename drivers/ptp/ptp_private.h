@@ -77,6 +77,7 @@ struct ptp_clock {
 
 struct ptp_vclock {
 	struct ptp_clock *pclock;
+	bool retiring;	/* protected by pclock->pincfg_mux */
 	struct ptp_clock_info info;
 	struct ptp_clock *clock;
 	struct hlist_node vclock_hash_node;
@@ -149,10 +150,16 @@ static inline bool ptp_clock_freerun(struct ptp_clock *ptp)
 extern const struct class ptp_class;
 
 int ptp_extts_init(struct ptp_clock *ptp);
+void ptp_extts_cleanup(struct ptp_clock *ptp);
+void ptp_extts_unregister(struct ptp_clock *child);
+bool ptp_extts_busy(struct ptp_clock *ptp, struct ptp_pin_desc *pin);
+bool ptp_extts_tracked(struct ptp_clock *ptp, unsigned int index);
 int ptp_extts_request_locked(struct ptp_clock *ptp,
 			     struct ptp_clock_request *req, bool on);
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		     bool on);
+void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
+void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
 
 /*
  * see ptp_chardev.c
