@@ -134,8 +134,6 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 		err = ptp_disable_pinfunc(ptp, func, chan);
 		if (err && func == PTP_PF_EXTTS)
 			return err;
-		pin1->func = PTP_PF_NONE;
-		pin1->chan = 0;
 	}
 
 	/* Disable whatever function was previously assigned to the requested
@@ -144,6 +142,11 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	err = ptp_disable_pinfunc(ptp, pin2->func, pin2->chan);
 	if (err && pin2->func == PTP_PF_EXTTS)
 		return err;
+
+	if (pin1) {
+		pin1->func = PTP_PF_NONE;
+		pin1->chan = 0;
+	}
 	pin2->func = func;
 	pin2->chan = chan;
 
