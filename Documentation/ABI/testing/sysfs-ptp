@@ -52,7 +52,9 @@ Date:		September 2010
 Contact:	Richard Cochran <richardcochran@gmail.com>
 Description:
 		This file contains the number of external timestamp
-		channels offered by the PTP hardware clock.
+		channels offered by the PTP hardware clock. A virtual
+		clock reports the parent channel count if capture is
+		supported, or zero otherwise.
 
 What:		/sys/class/ptp/ptp<N>/n_periodic_outputs
 Date:		September 2010
@@ -112,6 +114,13 @@ Description:
 		channel index followed by a "1" into the file.
 		To disable external timestamps, write the channel
 		index followed by a "0" into the file.
+
+		Each virtual clock controls its own inputs. Configure
+		the pins on the physical clock. This file and the
+		EXTTS ioctls share the enable state of each channel
+		on a clock. A sysfs enable requests no edge flags.
+		If another clock uses different flags, enabling fails
+		with EBUSY. Disabling does not flush the FIFO.
 
 What:		/sys/class/ptp/ptp<N>/fifo
 Date:		September 2010
