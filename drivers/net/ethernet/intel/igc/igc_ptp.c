@@ -243,6 +243,86 @@ static void igc_pin_extts(struct igc_adapter *igc, int chan, int pin)
 	wr32(IGC_CTRL_EXT, ctrl_ext);
 }
 
+static void igc_configure_aux(struct igc_adapter *igc, int unit)
+{
+	u32 enable = unit ? IGC_TSAUXC_EN_TS1 : IGC_TSAUXC_EN_TS0;
+	u32 cause = unit ? IGC_TSICR_AUTT1 : IGC_TSICR_AUTT0;
+	struct igc_aux *aux = &igc->aux[unit];
+	struct igc_hw *hw = &igc->hw;
+	u32 tsauxc = rd32(IGC_TSAUXC);
+	u32 tsim = rd32(IGC_TSIM);
+
+	if (aux->enabled) {
+		igc_pin_extts(igc, unit, aux->pin);
+		tsauxc |= enable;
+		tsim |= cause;
+	} else {
+		tsauxc &= ~enable;
+		tsim &= ~cause;
+	}
+	wr32(IGC_TSAUXC, tsauxc);
+	wr32(IGC_TSIM, tsim);
+	wrfl();
+}
+
+static int igc_extts(struct ptp_clock_info *ptp, struct ptp_extts_request *req,
+		     bool on)
+{
+	struct igc_adapter *igc = container_of(ptp, struct igc_adapter,
+					       ptp_caps);
+	int i, pin = 0, free_unit = -1;
+	struct igc_aux *aux;
+	unsigned long flags;
+	bool tx = false;
+	int err = 0;
+
+	if (on) {
+		if ((req->flags & PTP_STRICT_FLAGS) &&
+		    (req->flags & PTP_EXTTS_EDGES) != PTP_EXTTS_EDGES)
+			return -EOPNOTSUPP;
+		pin = ptp_find_pin(igc->ptp_clock, PTP_PF_EXTTS, req->index);
+		if (pin < 0)
+			return -EBUSY;
+	}
+
+	spin_lock_irqsave(&igc->tmreg_lock, flags);
+	for (i = 0; i < IGC_N_EXTTS; i++) {
+		aux = &igc->aux[i];
+		if (!aux->enabled) {
+			if (free_unit < 0 || i == req->index)
+				free_unit = i;
+			continue;
+		}
+		if (aux->channel == req->index) {
+			aux->enabled = on;
+			igc_configure_aux(igc, i);
+			goto out;
+		}
+	}
+
+	if (!on)
+		goto out;
+	if (free_unit < 0) {
+		err = -EBUSY;
+		goto out;
+	}
+
+	/* Capture is off. Drain any interrupt left by the previous owner
+	 * before publishing the new channel.
+	 */
+	tx = igc_read_tsync(igc);
+	aux = &igc->aux[free_unit];
+	aux->channel = req->index;
+	aux->pin = pin;
+	aux->enabled = true;
+	igc_configure_aux(igc, free_unit);
+out:
+	spin_unlock_irqrestore(&igc->tmreg_lock, flags);
+	if (tx)
+		igc_ptp_tx_tstamp_event(igc);
+	return err;
+}
+
 static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 				       struct ptp_clock_request *rq, int on)
 {
@@ -257,40 +337,7 @@ static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_EXTTS:
-		/* Reject requests failing to enable both edges. */
-		if ((rq->extts.flags & PTP_STRICT_FLAGS) &&
-		    (rq->extts.flags & PTP_ENABLE_FEATURE) &&
-		    (rq->extts.flags & PTP_EXTTS_EDGES) != PTP_EXTTS_EDGES)
-			return -EOPNOTSUPP;
-
-		if (on) {
-			pin = ptp_find_pin(igc->ptp_clock, PTP_PF_EXTTS,
-					   rq->extts.index);
-			if (pin < 0)
-				return -EBUSY;
-		}
-		if (rq->extts.index == 1) {
-			tsauxc_mask = IGC_TSAUXC_EN_TS1;
-			tsim_mask = IGC_TSICR_AUTT1;
-		} else {
-			tsauxc_mask = IGC_TSAUXC_EN_TS0;
-			tsim_mask = IGC_TSICR_AUTT0;
-		}
-		spin_lock_irqsave(&igc->tmreg_lock, flags);
-		tsauxc = rd32(IGC_TSAUXC);
-		tsim = rd32(IGC_TSIM);
-		if (on) {
-			igc_pin_extts(igc, rq->extts.index, pin);
-			tsauxc |= tsauxc_mask;
-			tsim |= tsim_mask;
-		} else {
-			tsauxc &= ~tsauxc_mask;
-			tsim &= ~tsim_mask;
-		}
-		wr32(IGC_TSAUXC, tsauxc);
-		wr32(IGC_TSIM, tsim);
-		spin_unlock_irqrestore(&igc->tmreg_lock, flags);
-		return 0;
+		return igc_extts(ptp, &rq->extts, on);
 
 	case PTP_CLK_REQ_PEROUT:
 		if (on) {
@@ -1316,6 +1363,7 @@ void igc_ptp_reset(struct igc_adapter *adapter)
 	u32 cycle_ctrl, ctrl, stat;
 	unsigned long flags;
 	u32 timadj;
+	int i;
 
 	if (!(adapter->ptp_flags & IGC_PTP_ENABLED))
 		return;
@@ -1375,6 +1423,10 @@ void igc_ptp_reset(struct igc_adapter *adapter)
 	/* Re-initialize the timer. */
 	if (hw->mac.type == igc_i225) {
 		igc_ptp_time_restore(adapter);
+		for (i = 0; i < IGC_N_EXTTS; i++) {
+			if (adapter->aux[i].enabled)
+				igc_configure_aux(adapter, i);
+		}
 	} else {
 		timecounter_init(&adapter->tc, &adapter->cc,
 				 ktime_to_ns(ktime_get_real()));

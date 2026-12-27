@@ -205,6 +205,12 @@ struct igc_ring {
 	struct xsk_buff_pool *xsk_pool;
 } ____cacheline_internodealigned_in_smp;
 
+struct igc_aux {
+	u8 channel;
+	u8 pin;
+	bool enabled;
+};
+
 /* Board specific private data structure */
 struct igc_adapter {
 	struct net_device *netdev;
@@ -319,8 +325,9 @@ struct igc_adapter {
 	struct igc_tx_timestamp_request tx_tstamp[IGC_MAX_TX_TSTAMP_REGS];
 	struct kernel_hwtstamp_config tstamp_config;
 	unsigned int ptp_flags;
-	/* System time value lock */
+	/* Protects time registers and AUX assignments. */
 	spinlock_t tmreg_lock;
+	struct igc_aux aux[IGC_N_EXTTS];
 	/* Free-running timer lock */
 	spinlock_t free_timer_lock;
 	struct cyclecounter cc;
@@ -788,6 +795,7 @@ void igc_ptp_tx_hang(struct igc_adapter *adapter);
 void igc_ptp_clear_xsk_tx_tstamp_queue(struct igc_adapter *adapter,
 				       u16 queue_id);
 void igc_ptp_read(struct igc_adapter *adapter, struct timespec64 *ts);
+bool igc_read_tsync(struct igc_adapter *adapter);
 void igc_ptp_tx_tstamp_event(struct igc_adapter *adapter);
 
 int igc_led_setup(struct igc_adapter *adapter);
