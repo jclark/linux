@@ -89,6 +89,38 @@ PTP hardware clock requirements for '.adjphase'
    that 'jumps' the PHC clock time based on the provided offset. It
    should correct the offset provided using an internal algorithm.
 
+External timestamps on virtual clocks
+=====================================
+
+A virtual clock can use the external timestamp inputs of a free-running
+parent PHC. Configure the pins on the PHC. The virtual clock advertises
+the same channel indices and has no programmable pins. Offset inputs do
+not provide this facility. The driver must report full timestamps in
+the parent clock's time domain and identify each event by its EXTTS
+channel. Sharing assumes that capture continues until disabled and
+that configuring one channel preserves the other active channels.
+
+Each clock can enable an input independently. For each shared stream,
+the first request starts capture and the last disable stops it.
+While another clock uses the channel, the effective flags must match,
+including PTP_STRICT_FLAGS.
+An incompatible request or a pin change affecting a virtual clock's
+active input fails with EBUSY. Drivers must preserve active captures
+when rejecting a request. Granting write access to a virtual clock lets
+the writer use scarce capture resources and keep a pin busy.
+
+The EXTTS ioctls and sysfs configure the clock. Each open file has its
+own event queue and mask. Closing it leaves capture enabled. Disabling
+capture leaves queued events readable. Removing a virtual clock releases
+all its inputs.
+
+The core decides which clocks receive an event when the driver reports
+it. An edge racing an enable can be missed, and hardware can report an
+older edge after an enable. Conversion uses the virtual clock's time
+and rate at delivery. Later adjustments do not change queued timestamps.
+A sample at least 2^31 ns from the last virtual clock reference sample
+is discarded because its direction would be ambiguous.
+
 Supported hardware
 ==================
 
