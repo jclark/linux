@@ -5,9 +5,14 @@
 
 #include "ptp_private.h"
 
+/* The physical clock's pincfg_mux serializes all configuration changes.
+ * Interrupt handlers need only the RCU list and the PHC delivery flag.
+ */
 struct ptp_extts_channel {
+	struct hlist_head users;
 	unsigned int flags;
 	bool phc;
+	bool mute;
 };
 
 int ptp_extts_init(struct ptp_clock *ptp)
@@ -45,4 +50,26 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 {
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &ptp->pincfg_mux)
 		return ptp_extts_request_locked(ptp, req, on);
+}
+
+void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
+{
+	struct ptp_clock_event converted = {
+		.type = PTP_CLOCK_EXTTS,
+		.index = event->index,
+	};
+	struct ptp_extts_channel *ch = &ptp->extts[event->index];
+	struct ptp_extts_user *user;
+
+	guard(rcu)();
+	if (!READ_ONCE(ch->mute))
+		ptp_queue_event(ptp, event);
+
+	hlist_for_each_entry_rcu(user, &ch->users, node) {
+		struct ptp_vclock *vc = info_to_vclock(user->clock->info);
+
+		if (ptp_vclock_convert(vc, event->timestamp,
+				       &converted.timestamp))
+			ptp_queue_event(user->clock, &converted);
+	}
 }

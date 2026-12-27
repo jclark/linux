@@ -75,6 +75,11 @@ struct ptp_clock {
 #define cc_to_vclock(d) container_of((d), struct ptp_vclock, cc)
 #define dw_to_vclock(d) container_of((d), struct ptp_vclock, refresh_work)
 
+struct ptp_extts_user {
+	struct hlist_node node;
+	struct ptp_clock *clock;
+};
+
 struct ptp_vclock {
 	struct ptp_clock *pclock;
 	struct ptp_clock_info info;
@@ -153,6 +158,7 @@ int ptp_extts_request_locked(struct ptp_clock *ptp,
 			     struct ptp_clock_request *req, bool on);
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		     bool on);
+void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
 void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
 
 /*

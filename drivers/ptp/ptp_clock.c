@@ -578,6 +578,12 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 		break;
 
 	case PTP_CLOCK_EXTTS:
+		if (ptp->extts &&
+		    (unsigned int)event->index < ptp->info->n_ext_ts) {
+			ptp_extts_event(ptp, event);
+			break;
+		}
+		fallthrough;
 	case PTP_CLOCK_EXTOFF:
 		ptp_queue_event(ptp, event);
 		break;
