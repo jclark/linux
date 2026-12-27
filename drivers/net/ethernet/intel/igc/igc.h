@@ -208,6 +208,7 @@ struct igc_ring {
 struct igc_aux {
 	u8 channel;
 	u8 pin;
+	bool cycles;
 	bool enabled;
 };
 
