@@ -19,12 +19,23 @@ int ptp_extts_init(struct ptp_clock *ptp)
 {
 	struct ptp_clock_info *info = ptp->info;
 
-	if (ptp->has_cycles || !info->n_ext_ts ||
+	if ((ptp->has_cycles && !info->enable_extts_cycles) ||
+	    !info->n_ext_ts ||
 	    (info->supported_extts_flags & PTP_EXT_OFFSET))
 		return 0;
 
 	ptp->extts = kcalloc(info->n_ext_ts, sizeof(*ptp->extts), GFP_KERNEL);
 	return ptp->extts ? 0 : -ENOMEM;
+}
+
+static int child_capture(struct ptp_clock *ptp, struct ptp_clock_request *req,
+			 bool on)
+{
+	struct ptp_clock_info *info = ptp->info;
+
+	if (ptp->has_cycles)
+		return info->enable_extts_cycles(info, &req->extts, on);
+	return info->enable(info, req, on);
 }
 
 int ptp_extts_request_locked(struct ptp_clock *ptp,
@@ -43,7 +54,7 @@ int ptp_extts_request_locked(struct ptp_clock *ptp,
 	if (on && !hlist_empty(&ch->users) && flags != ch->flags)
 		return -EBUSY;
 
-	if (hlist_empty(&ch->users)) {
+	if (ptp->has_cycles || hlist_empty(&ch->users)) {
 		/* Preserve repeated requests, including explicit disables. */
 		err = info->enable(info, req, on);
 		if (err)
@@ -80,11 +91,11 @@ static int vclock_request(struct ptp_clock *ptp, struct ptp_clock *child,
 	if (on && (other || ch->phc) && flags != ch->flags)
 		return -EBUSY;
 
-	if (!other && !ch->phc) {
+	if (!other && (ptp->has_cycles || !ch->phc)) {
 		/* The driver may report an edge before enable returns. */
-		if (on)
+		if (on && !ptp->has_cycles)
 			WRITE_ONCE(ch->mute, true);
-		err = ptp->info->enable(ptp->info, req, on);
+		err = child_capture(ptp, req, on);
 		if (err) {
 			if (on && !active)
 				WRITE_ONCE(ch->mute, muted);
@@ -168,7 +179,7 @@ void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 	struct ptp_extts_user *user;
 
 	guard(rcu)();
-	if (!READ_ONCE(ch->mute))
+	if (!ptp->has_cycles && !READ_ONCE(ch->mute))
 		ptp_queue_event(ptp, event);
 
 	hlist_for_each_entry_rcu(user, &ch->users, node) {
