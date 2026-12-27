@@ -255,17 +255,18 @@ static const struct cyclecounter ptp_vclock_cc = {
 
 struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 {
+	unsigned int n_ext_ts = pclock->extts ? pclock->info->n_ext_ts : 0;
 	struct ptp_vclock *vclock;
 	int err;
 
-	vclock = kzalloc_obj(*vclock);
+	vclock = kzalloc_flex(*vclock, extts, n_ext_ts);
 	if (!vclock)
 		return ERR_PTR(-ENOMEM);
 
 	vclock->pclock = pclock;
 	vclock->info = ptp_vclock_info;
 	if (pclock->extts) {
-		vclock->info.n_ext_ts = pclock->info->n_ext_ts;
+		vclock->info.n_ext_ts = n_ext_ts;
 		vclock->info.supported_extts_flags =
 			pclock->info->supported_extts_flags;
 	}
@@ -312,7 +313,6 @@ free_vclock:
 
 void ptp_vclock_unregister(struct ptp_vclock *vclock)
 {
-	ptp_extts_unregister(vclock->clock);
 	ptp_vclock_hash_del(vclock);
 
 	ptp_clock_unregister(vclock->clock);

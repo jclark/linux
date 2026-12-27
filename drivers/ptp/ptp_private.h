@@ -75,9 +75,13 @@ struct ptp_clock {
 #define cc_to_vclock(d) container_of((d), struct ptp_vclock, cc)
 #define dw_to_vclock(d) container_of((d), struct ptp_vclock, refresh_work)
 
+struct ptp_extts_user {
+	struct hlist_node node;
+	struct ptp_clock *clock;
+};
+
 struct ptp_vclock {
 	struct ptp_clock *pclock;
-	bool retiring;	/* protected by pclock->pincfg_mux */
 	struct ptp_clock_info info;
 	struct ptp_clock *clock;
 	struct hlist_node vclock_hash_node;
@@ -93,6 +97,7 @@ struct ptp_vclock {
 	/* Owned by the auxiliary worker. */
 	unsigned long retry_delay;
 	unsigned long refresh_deadline;
+	struct ptp_extts_user extts[];
 };
 
 /*

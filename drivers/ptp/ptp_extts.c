@@ -5,11 +5,6 @@
 
 #include "ptp_private.h"
 
-struct ptp_extts_user {
-	struct hlist_node node;
-	struct ptp_clock *clock;
-};
-
 /* The physical clock's pincfg_mux serializes all configuration changes.
  * Interrupt handlers need only the RCU list and the PHC delivery flag.
  */
@@ -107,37 +102,19 @@ static int vclock_request(struct ptp_clock *ptp, struct ptp_clock *child,
 {
 	unsigned int flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
 	struct ptp_extts_channel *ch = &ptp->extts[req->extts.index];
-	struct ptp_extts_user *user, *pos;
+	struct ptp_vclock *vc = info_to_vclock(child->info);
+	struct ptp_extts_user *user = &vc->extts[req->extts.index];
+	bool active = !hlist_unhashed(&user->node);
 	bool other;
 	int err;
 
-	user = NULL;
-	hlist_for_each_entry(pos, &ch->users, node) {
-		if (pos->clock == child) {
-			user = pos;
-			break;
-		}
-	}
-
-	if (!on && !user)
+	if (on == active && (!on || flags == ch->flags))
 		return 0;
 
-	if (user)
-		other = !hlist_is_singular_node(&user->node, &ch->users);
-	else
-		other = !hlist_empty(&ch->users);
+	other = !hlist_empty(&ch->users) &&
+		!hlist_is_singular_node(&user->node, &ch->users);
 	if (on && (other || ch->phc) && flags != ch->flags)
 		return -EBUSY;
-
-	if (on && user && flags == ch->flags)
-		return 0;
-
-	if (on && !user) {
-		user = kzalloc_obj(*user);
-		if (!user)
-			return -ENOMEM;
-		user->clock = child;
-	}
 
 	if (!other && (ptp->has_cycles || !ch->phc)) {
 		/* The driver may report an edge before enable returns. */
@@ -145,11 +122,9 @@ static int vclock_request(struct ptp_clock *ptp, struct ptp_clock *child,
 			WRITE_ONCE(ch->mute, true);
 		err = child_capture(ptp, req, on);
 		if (err) {
-			if (on && hlist_unhashed(&user->node)) {
+			if (on && !active)
 				WRITE_ONCE(ch->mute, false);
-				kfree(user);
-			}
-			if (on || !info_to_vclock(child->info)->retiring)
+			if (on || !READ_ONCE(child->defunct))
 				return err;
 
 			/* Never leave a reference to a disappearing clock. */
@@ -161,14 +136,15 @@ static int vclock_request(struct ptp_clock *ptp, struct ptp_clock *child,
 
 	if (on) {
 		ch->flags = flags;
-		if (hlist_unhashed(&user->node))
+		if (!active) {
+			user->clock = child;
 			hlist_add_head_rcu(&user->node, &ch->users);
+		}
 	} else {
-		hlist_del_rcu(&user->node);
+		hlist_del_init_rcu(&user->node);
 		synchronize_rcu();
 		if (!other && !ch->cleanup)
 			WRITE_ONCE(ch->mute, false);
-		kfree(user);
 	}
 	return 0;
 }
@@ -197,21 +173,17 @@ int ptp_extts_request_locked(struct ptp_clock *ptp,
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		     bool on)
 {
-	struct ptp_vclock *vclock;
-	struct ptp_clock *parent;
+	struct ptp_clock *parent = ptp;
 	int err;
 
-	if (!ptp->is_virtual_clock) {
-		scoped_cond_guard(mutex_intr, return -ERESTARTSYS,
-				  &ptp->pincfg_mux)
-			return ptp_extts_request_locked(ptp, req, on);
-	}
+	if (ptp->is_virtual_clock)
+		parent = info_to_vclock(ptp->info)->pclock;
 
-	vclock = info_to_vclock(ptp->info);
-	parent = vclock->pclock;
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS,
 			  &parent->pincfg_mux) {
-		if (vclock->retiring)
+		if (ptp == parent)
+			return ptp_extts_request_locked(ptp, req, on);
+		if (READ_ONCE(ptp->defunct))
 			return -ENODEV;
 		if (on && parent->extts[req->extts.index].cleanup) {
 			err = retry_disable(parent, req->extts.index);
@@ -230,7 +202,6 @@ void ptp_extts_unregister(struct ptp_clock *child)
 	unsigned int i;
 
 	guard(mutex)(&parent->pincfg_mux);
-	vclock->retiring = true;
 	for (i = 0; i < vclock->info.n_ext_ts; i++) {
 		req.extts.index = i;
 		vclock_request(parent, child, &req, false);
