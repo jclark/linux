@@ -158,8 +158,18 @@ struct ptp_system_timestamp {
  *                   where system time is realtime and monotonic.
  *
  * @enable:   Request driver to enable or disable an ancillary feature.
+ *            Preserve active cycle capture on the same channel.
  *            parameter request: Desired resource to enable or disable.
  *            parameter on: Caller passes one to enable or zero to disable.
+ *
+ * @enable_extts_cycles: Enable or disable capture in the same domain as
+ *                       getcycles64. Optional on a PHC with separate
+ *                       cycles. Report PTP_CLOCK_EXTTS_CYCLES events
+ *                       independently of ordinary EXTTS events. Preserve
+ *                       the other stream and leave active captures intact
+ *                       on failure. Release capture resources on disable
+ *                       even if the last virtual clock is being removed.
+ *                       Called with the pin mutex held.
  *
  * @verify:   Confirm that a pin can perform a given function. The PTP
  *            Hardware Clock subsystem maintains the 'pin_config'
@@ -219,6 +229,8 @@ struct ptp_clock_info {
 			      struct system_device_crosststamp *cts);
 	int (*enable)(struct ptp_clock_info *ptp,
 		      struct ptp_clock_request *request, int on);
+	int (*enable_extts_cycles)(struct ptp_clock_info *ptp,
+				   struct ptp_extts_request *req, int on);
 	int (*verify)(struct ptp_clock_info *ptp, unsigned int pin,
 		      enum ptp_pin_function func, unsigned int chan);
 	long (*do_aux_work)(struct ptp_clock_info *ptp);
@@ -231,6 +243,7 @@ struct ptp_clock;
 enum ptp_clock_events {
 	PTP_CLOCK_ALARM,
 	PTP_CLOCK_EXTTS,
+	PTP_CLOCK_EXTTS_CYCLES,
 	PTP_CLOCK_EXTOFF,
 	PTP_CLOCK_PPS,
 	PTP_CLOCK_PPSUSR,
@@ -241,7 +254,8 @@ enum ptp_clock_events {
  *
  * @type:  One of the ptp_clock_events enumeration values.
  * @index: Identifies the source of the event.
- * @timestamp: When the event occurred (%PTP_CLOCK_EXTTS only).
+ * @timestamp: Captured nanoseconds in PHC time (%PTP_CLOCK_EXTTS) or
+ *             in the cycle domain (%PTP_CLOCK_EXTTS_CYCLES).
  * @offset:    When the event occurred (%PTP_CLOCK_EXTOFF only).
  * @pps_times: When the event occurred (%PTP_CLOCK_PPSUSR only).
  */
