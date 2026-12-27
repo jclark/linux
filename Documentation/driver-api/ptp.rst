@@ -100,6 +100,16 @@ the parent clock's time domain and identify each event by its EXTTS
 channel. Sharing assumes that capture continues until disabled and
 that configuring one channel preserves the other active channels.
 
+A PHC with a separate cycle counter must implement enable_extts_cycles()
+to offer external timestamps on virtual clocks. The first virtual clock
+starts cycle capture and the last one stops it. The driver must also
+accept changes to the settings of a sole user or return an error without
+disturbing capture. Report PTP_CLOCK_EXTTS_CYCLES with the captured
+nanoseconds in the same domain as getcycles64(). Zero is valid. These
+events go only to virtual clocks. Ordinary PHC capture uses enable()
+independently and may need another hardware resource. The driver can
+report either event without waiting for the other.
+
 Each clock can enable an input independently. For each shared stream,
 the first request starts capture and the last disable stops it.
 While another clock uses the channel, the effective flags must match,
