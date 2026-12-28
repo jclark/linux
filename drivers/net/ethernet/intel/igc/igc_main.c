@@ -5614,7 +5614,7 @@ static void igc_tsync_interrupt(struct igc_adapter *adapter)
 		nsec = rd32(IGC_AUXSTMPL0);
 		sec  = rd32(IGC_AUXSTMPH0);
 		event.type = PTP_CLOCK_EXTTS;
-		event.index = 0;
+		event.index = adapter->aux[0].channel;
 		event.timestamp = sec * NSEC_PER_SEC + nsec;
 		ptp_clock_event(adapter->ptp_clock, &event);
 	}
@@ -5623,7 +5623,7 @@ static void igc_tsync_interrupt(struct igc_adapter *adapter)
 		nsec = rd32(IGC_AUXSTMPL1);
 		sec  = rd32(IGC_AUXSTMPH1);
 		event.type = PTP_CLOCK_EXTTS;
-		event.index = 1;
+		event.index = adapter->aux[1].channel;
 		event.timestamp = sec * NSEC_PER_SEC + nsec;
 		ptp_clock_event(adapter->ptp_clock, &event);
 	}
