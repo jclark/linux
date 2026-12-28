@@ -161,6 +161,11 @@ struct ptp_system_timestamp {
  *            parameter request: Desired resource to enable or disable.
  *            parameter on: Caller passes one to enable or zero to disable.
  *
+ * @enable_extts_cycles: Like @enable for PTP_CLK_REQ_EXTTS, but capture the
+ *                       counter read by getcycles64 and report it in
+ *                       PTP_CLOCK_EXTTS_CYCLES events. Independent of any
+ *                       capture started by @enable on the same channel.
+ *
  * @verify:   Confirm that a pin can perform a given function. The PTP
  *            Hardware Clock subsystem maintains the 'pin_config'
  *            array on behalf of the drivers, but the PHC subsystem
@@ -219,6 +224,8 @@ struct ptp_clock_info {
 			      struct system_device_crosststamp *cts);
 	int (*enable)(struct ptp_clock_info *ptp,
 		      struct ptp_clock_request *request, int on);
+	int (*enable_extts_cycles)(struct ptp_clock_info *ptp,
+				   struct ptp_clock_request *request, int on);
 	int (*verify)(struct ptp_clock_info *ptp, unsigned int pin,
 		      enum ptp_pin_function func, unsigned int chan);
 	long (*do_aux_work)(struct ptp_clock_info *ptp);
@@ -231,6 +238,7 @@ struct ptp_clock;
 enum ptp_clock_events {
 	PTP_CLOCK_ALARM,
 	PTP_CLOCK_EXTTS,
+	PTP_CLOCK_EXTTS_CYCLES,
 	PTP_CLOCK_EXTOFF,
 	PTP_CLOCK_PPS,
 	PTP_CLOCK_PPSUSR,
@@ -241,7 +249,8 @@ enum ptp_clock_events {
  *
  * @type:  One of the ptp_clock_events enumeration values.
  * @index: Identifies the source of the event.
- * @timestamp: When the event occurred (%PTP_CLOCK_EXTTS only).
+ * @timestamp: When the event occurred (%PTP_CLOCK_EXTTS and
+ *             %PTP_CLOCK_EXTTS_CYCLES only).
  * @offset:    When the event occurred (%PTP_CLOCK_EXTOFF only).
  * @pps_times: When the event occurred (%PTP_CLOCK_PPSUSR only).
  */

@@ -569,8 +569,12 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 	case PTP_CLOCK_ALARM:
 		break;
 
+	case PTP_CLOCK_EXTTS_CYCLES:
+		ptp_extts_event(ptp, event);
+		break;
+
 	case PTP_CLOCK_EXTTS:
-		if (!ptp_extts_event(ptp, event))
+		if (!ptp->has_cycles && !ptp_extts_event(ptp, event))
 			break;
 		fallthrough;
 	case PTP_CLOCK_EXTOFF:

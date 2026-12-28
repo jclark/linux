@@ -17,7 +17,7 @@ int ptp_extts_init(struct ptp_clock *ptp)
 	int i, n = ptp->info->n_ext_ts;
 
 	/* Virtual clocks need timestamps from the counter that they run on. */
-	if (!n || ptp->has_cycles ||
+	if (!n || (ptp->has_cycles && !ptp->info->enable_extts_cycles) ||
 	    (ptp->info->supported_extts_flags & PTP_EXT_OFFSET))
 		return 0;
 
@@ -51,6 +51,15 @@ static struct ptp_extts_chan *extts_chan(struct ptp_clock *phc, unsigned int i)
 	return &phc->extts_chans[i];
 }
 
+static int extts_capture(struct ptp_clock *phc, struct ptp_clock_request *req,
+			 int on)
+{
+	if (phc->has_cycles)
+		return phc->info->enable_extts_cycles(phc->info, req, on);
+
+	return phc->info->enable(phc->info, req, on);
+}
+
 static int extts_start(struct ptp_clock *phc, struct ptp_extts_chan *ch,
 		       struct ptp_extts_user *user,
 		       struct ptp_clock_request *req)
@@ -60,7 +69,7 @@ static int extts_start(struct ptp_clock *phc, struct ptp_extts_chan *ch,
 
 	if (hlist_empty(&ch->users) ||
 	    hlist_is_singular_node(&user->node, &ch->users)) {
-		err = phc->info->enable(phc->info, req, 1);
+		err = extts_capture(phc, req, 1);
 		if (err)
 			return err;
 		ch->flags = flags;
@@ -83,7 +92,7 @@ static int extts_stop(struct ptp_clock *phc, struct ptp_extts_chan *ch,
 		synchronize_rcu();
 	}
 
-	return hlist_empty(&ch->users) ? phc->info->enable(phc->info, req, 0) : 0;
+	return hlist_empty(&ch->users) ? extts_capture(phc, req, 0) : 0;
 }
 
 int __ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
@@ -93,7 +102,8 @@ int __ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 	unsigned int i = req->extts.index;
 	struct ptp_extts_chan *ch = extts_chan(phc, i);
 
-	if (!ch)
+	/* With a separate cycle counter, the PHC has a capture of its own. */
+	if (!ch || (ptp == phc && phc->has_cycles))
 		return phc->info->enable(phc->info, req, on);
 
 	return on ? extts_start(phc, ch, &ptp->extts[i], req) :
@@ -141,6 +151,8 @@ bool ptp_extts_event(struct ptp_clock *phc, struct ptp_clock_event *event)
 	struct ptp_clock_event ev = *event;
 	struct ptp_extts_user *user;
 	bool ret = false;
+
+	ev.type = PTP_CLOCK_EXTTS;
 
 	/* With no users, the PHC still gets whatever the driver reports. */
 	if (!ch || hlist_empty(&ch->users))
