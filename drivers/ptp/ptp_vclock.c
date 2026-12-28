@@ -58,9 +58,23 @@ static int ptp_vclock_sample(struct ptp_vclock *vclock)
 	return err;
 }
 
+/* Convert a parent timestamp to virtual clock time, in any context */
+u64 ptp_vclock_convert(struct ptp_vclock *vclock, u64 cycles)
+{
+	unsigned long flags;
+	u64 ns;
+
+	spin_lock_irqsave(&vclock->tc_lock, flags);
+	ns = timecounter_cyc2time(&vclock->tc, cycles);
+	spin_unlock_irqrestore(&vclock->tc_lock, flags);
+
+	return ns;
+}
+
 static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
+	unsigned long flags;
 	s64 adj;
 	int err;
 
@@ -71,8 +85,10 @@ static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
 	if (!err) {
+		spin_lock_irqsave(&vclock->tc_lock, flags);
 		timecounter_read(&vclock->tc);
 		vclock->cc.mult = PTP_VCLOCK_CC_MULT + adj;
+		spin_unlock_irqrestore(&vclock->tc_lock, flags);
 	}
 	mutex_unlock(&vclock->lock);
 
@@ -82,10 +98,13 @@ static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 static int ptp_vclock_adjtime(struct ptp_clock_info *ptp, s64 delta)
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
+	unsigned long flags;
 
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
+	spin_lock_irqsave(&vclock->tc_lock, flags);
 	timecounter_adjtime(&vclock->tc, delta);
+	spin_unlock_irqrestore(&vclock->tc_lock, flags);
 	mutex_unlock(&vclock->lock);
 
 	return 0;
@@ -95,13 +114,17 @@ static int ptp_vclock_gettime(struct ptp_clock_info *ptp,
 			      struct timespec64 *ts)
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
+	unsigned long flags;
 	int err;
 
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
-	if (!err)
+	if (!err) {
+		spin_lock_irqsave(&vclock->tc_lock, flags);
 		*ts = ns_to_timespec64(timecounter_read(&vclock->tc));
+		spin_unlock_irqrestore(&vclock->tc_lock, flags);
+	}
 	mutex_unlock(&vclock->lock);
 
 	return err;
@@ -134,13 +157,17 @@ static int ptp_vclock_settime(struct ptp_clock_info *ptp,
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
 	u64 ns = timespec64_to_ns(ts);
+	unsigned long flags;
 	int err;
 
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
-	if (!err)
+	if (!err) {
+		spin_lock_irqsave(&vclock->tc_lock, flags);
 		timecounter_init(&vclock->tc, &vclock->cc, ns);
+		spin_unlock_irqrestore(&vclock->tc_lock, flags);
+	}
 	mutex_unlock(&vclock->lock);
 
 	return err;
@@ -247,6 +274,7 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 	INIT_HLIST_NODE(&vclock->vclock_hash_node);
 
 	mutex_init(&vclock->lock);
+	spin_lock_init(&vclock->tc_lock);
 
 	err = ptp_vclock_sample(vclock);
 	if (err)
