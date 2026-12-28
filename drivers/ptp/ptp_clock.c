@@ -555,11 +555,24 @@ int ptp_clock_unregister(struct ptp_clock *ptp)
 }
 EXPORT_SYMBOL(ptp_clock_unregister);
 
-void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
+/* Add an external timestamp or offset to the clock's interested queues */
+void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 {
 	struct timestamp_event_queue *tsevq;
-	struct pps_event_time evt;
 	unsigned long flags;
+
+	spin_lock_irqsave(&ptp->tsevqs_lock, flags);
+	list_for_each_entry(tsevq, &ptp->tsevqs, qlist) {
+		if (test_bit((unsigned int)event->index, tsevq->mask))
+			enqueue_external_timestamp(tsevq, event);
+	}
+	spin_unlock_irqrestore(&ptp->tsevqs_lock, flags);
+	wake_up_interruptible(&ptp->tsev_wq);
+}
+
+void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
+{
+	struct pps_event_time evt;
 
 	switch (event->type) {
 
@@ -567,15 +580,11 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 		break;
 
 	case PTP_CLOCK_EXTTS:
+		ptp_extts_event(ptp, event);
+		break;
+
 	case PTP_CLOCK_EXTOFF:
-		/* Enqueue timestamp on selected queues */
-		spin_lock_irqsave(&ptp->tsevqs_lock, flags);
-		list_for_each_entry(tsevq, &ptp->tsevqs, qlist) {
-			if (test_bit((unsigned int)event->index, tsevq->mask))
-				enqueue_external_timestamp(tsevq, event);
-		}
-		spin_unlock_irqrestore(&ptp->tsevqs_lock, flags);
-		wake_up_interruptible(&ptp->tsev_wq);
+		ptp_queue_event(ptp, event);
 		break;
 
 	case PTP_CLOCK_PPS:

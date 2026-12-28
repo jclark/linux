@@ -75,6 +75,12 @@ struct ptp_clock {
 #define cc_to_vclock(d) container_of((d), struct ptp_vclock, cc)
 #define dw_to_vclock(d) container_of((d), struct ptp_vclock, refresh_work)
 
+/* A virtual clock's use of an external timestamp channel */
+struct ptp_vclock_extts {
+	struct hlist_node node;	/* in the channel's list while enabled */
+	struct ptp_clock *clock;
+};
+
 struct ptp_vclock {
 	struct ptp_clock *pclock;
 	struct ptp_clock_info info;
@@ -148,6 +154,12 @@ static inline bool ptp_clock_freerun(struct ptp_clock *ptp)
 extern const struct class ptp_class;
 
 /*
+ * see ptp_clock.c
+ */
+
+void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
+
+/*
  * see ptp_extts.c
  */
 
@@ -159,6 +171,8 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 /* caller must hold pincfg_mux */
 int ptp_extts_enable_locked(struct ptp_clock *ptp,
 			    struct ptp_clock_request *req, bool on);
+
+void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
 
 /*
  * see ptp_chardev.c

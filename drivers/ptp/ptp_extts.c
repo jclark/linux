@@ -6,10 +6,13 @@
 
 #include "ptp_private.h"
 
-/* State of an external timestamp channel, protected by pincfg_mux */
+/* State of an external timestamp channel. Changes hold pincfg_mux. Events
+ * read phc_enabled and the list of virtual clocks under RCU.
+ */
 struct ptp_extts_channel {
-	unsigned int flags;	/* flags of the last successful enable */
-	bool phc_enabled;	/* the PHC has requested timestamps */
+	struct hlist_head vclocks;	/* virtual clocks using the channel */
+	unsigned int flags;		/* flags of the last successful enable */
+	bool phc_enabled;		/* the PHC has requested timestamps */
 };
 
 int ptp_extts_init(struct ptp_clock *ptp)
@@ -54,10 +57,10 @@ int ptp_extts_enable_locked(struct ptp_clock *ptp,
 	 * the next user of the channel programs the hardware again.
 	 */
 	if (!on) {
-		ch->phc_enabled = false;
+		WRITE_ONCE(ch->phc_enabled, false);
 	} else if (!err) {
 		ch->flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
-		ch->phc_enabled = true;
+		WRITE_ONCE(ch->phc_enabled, true);
 	}
 
 	return err;
@@ -68,4 +71,43 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 {
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &ptp->pincfg_mux)
 		return ptp_extts_enable_locked(ptp, req, on);
+}
+
+/* Without virtual clocks, pass on every event that the driver reports */
+static bool ptp_extts_deliver_to_phc(struct ptp_extts_channel *ch)
+{
+	return READ_ONCE(ch->phc_enabled) || hlist_empty(&ch->vclocks);
+}
+
+static void ptp_extts_deliver_to_vclocks(struct ptp_extts_channel *ch,
+					 struct ptp_clock_event *event)
+{
+	struct ptp_clock_event vclock_event = {
+		.type = PTP_CLOCK_EXTTS,
+		.index = event->index,
+	};
+	struct ptp_vclock_extts *extts;
+
+	hlist_for_each_entry_rcu(extts, &ch->vclocks, node) {
+		if (ptp_vclock_convert(info_to_vclock(extts->clock->info),
+				       event->timestamp,
+				       &vclock_event.timestamp))
+			ptp_queue_event(extts->clock, &vclock_event);
+	}
+}
+
+void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
+{
+	struct ptp_extts_channel *ch = ptp_extts_channel(ptp, event->index);
+
+	if (!ch) {
+		ptp_queue_event(ptp, event);
+		return;
+	}
+
+	rcu_read_lock();
+	if (ptp_extts_deliver_to_phc(ch))
+		ptp_queue_event(ptp, event);
+	ptp_extts_deliver_to_vclocks(ch, event);
+	rcu_read_unlock();
 }
