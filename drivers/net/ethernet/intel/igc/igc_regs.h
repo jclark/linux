@@ -212,6 +212,7 @@
 #define IGC_TRGTTIMH1	0x0B650 /* Target Time Register 1 High - RW */
 #define IGC_FREQOUT0	0x0B654 /* Frequency Out 0 Control Register - RW */
 #define IGC_FREQOUT1	0x0B658 /* Frequency Out 1 Control Register - RW */
+/* Writing AUXSTMPL selects the timer to capture. */
 #define IGC_AUXSTMPL(_n)	(0x0B65C + ((_n) * 8)) /* Auxiliary Time Stamp Low  - RO */
 #define IGC_AUXSTMPH(_n)	(0x0B660 + ((_n) * 8)) /* Auxiliary Time Stamp High - RO */
 

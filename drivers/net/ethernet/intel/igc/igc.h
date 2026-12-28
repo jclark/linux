@@ -209,6 +209,7 @@ struct igc_ring {
 struct igc_aux {
 	u8 channel;
 	u8 pin;
+	bool cycles;	/* capture SYSTIM1 rather than SYSTIM0 */
 	bool enabled;
 };
 

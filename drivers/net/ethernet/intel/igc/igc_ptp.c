@@ -243,6 +243,15 @@ static void igc_pin_extts(struct igc_adapter *igc, int chan, int pin)
 	wr32(IGC_CTRL_EXT, ctrl_ext);
 }
 
+/* Select the timer that an auxiliary timestamp unit captures */
+static void igc_select_aux_timer(struct igc_adapter *igc, int unit, bool cycles)
+{
+	struct igc_hw *hw = &igc->hw;
+
+	wr32(IGC_AUXSTMPL(unit), cycles ? IGC_AUX_IO_TIMER_SEL_SYSTIM1 :
+					  IGC_AUX_IO_TIMER_SEL_SYSTIM0);
+}
+
 /* Program an auxiliary timestamp unit from its software state */
 static void igc_configure_aux(struct igc_adapter *igc, int unit)
 {
@@ -257,6 +266,7 @@ static void igc_configure_aux(struct igc_adapter *igc, int unit)
 
 	if (aux->enabled) {
 		igc_pin_extts(igc, unit, aux->pin);
+		igc_select_aux_timer(igc, unit, aux->cycles);
 		tsauxc |= IGC_TSAUXC_EN_TS(unit);
 		tsim |= IGC_TSICR_AUTT(unit);
 	} else {
@@ -266,16 +276,22 @@ static void igc_configure_aux(struct igc_adapter *igc, int unit)
 
 	wr32(IGC_TSAUXC, tsauxc);
 	wr32(IGC_TSIM, tsim);
+	if (!aux->enabled)
+		igc_select_aux_timer(igc, unit, false);
 	wrfl();
 }
 
-/* Return the unit capturing a channel, or -1 if there is none */
-static int igc_find_aux(struct igc_adapter *igc, unsigned int channel)
+/* Return the unit capturing a channel in the given time domain, or -1 if
+ * there is none
+ */
+static int igc_find_aux(struct igc_adapter *igc, unsigned int channel,
+			bool cycles)
 {
 	int i;
 
 	for (i = 0; i < IGC_N_EXTTS; i++) {
-		if (igc->aux[i].enabled && igc->aux[i].channel == channel)
+		if (igc->aux[i].enabled && igc->aux[i].channel == channel &&
+		    igc->aux[i].cycles == cycles)
 			return i;
 	}
 
@@ -301,7 +317,7 @@ static int igc_find_free_aux(struct igc_adapter *igc, unsigned int channel)
 }
 
 static int igc_extts_enable(struct igc_adapter *igc,
-			    struct ptp_extts_request *req)
+			    struct ptp_extts_request *req, bool cycles)
 {
 	bool tx_tstamp = false;
 	unsigned long flags;
@@ -319,7 +335,7 @@ static int igc_extts_enable(struct igc_adapter *igc,
 
 	spin_lock_irqsave(&igc->tmreg_lock, flags);
 
-	unit = igc_find_aux(igc, req->index);
+	unit = igc_find_aux(igc, req->index, cycles);
 	if (unit < 0) {
 		unit = igc_find_free_aux(igc, req->index);
 		if (unit < 0) {
@@ -335,6 +351,7 @@ static int igc_extts_enable(struct igc_adapter *igc,
 	igc->aux[unit] = (struct igc_aux) {
 		.channel = req->index,
 		.pin = pin,
+		.cycles = cycles,
 		.enabled = true,
 	};
 	igc_configure_aux(igc, unit);
@@ -348,18 +365,31 @@ out:
 }
 
 static void igc_extts_disable(struct igc_adapter *igc,
-			      struct ptp_extts_request *req)
+			      struct ptp_extts_request *req, bool cycles)
 {
 	unsigned long flags;
 	int unit;
 
 	spin_lock_irqsave(&igc->tmreg_lock, flags);
-	unit = igc_find_aux(igc, req->index);
+	unit = igc_find_aux(igc, req->index, cycles);
 	if (unit >= 0) {
 		igc->aux[unit].enabled = false;
 		igc_configure_aux(igc, unit);
 	}
 	spin_unlock_irqrestore(&igc->tmreg_lock, flags);
+}
+
+static int igc_ptp_enable_extts_cycles(struct ptp_clock_info *ptp,
+				       struct ptp_extts_request *req, int on)
+{
+	struct igc_adapter *igc =
+		container_of(ptp, struct igc_adapter, ptp_caps);
+
+	if (on)
+		return igc_extts_enable(igc, req, true);
+
+	igc_extts_disable(igc, req, true);
+	return 0;
 }
 
 static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
@@ -377,8 +407,8 @@ static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 	switch (rq->type) {
 	case PTP_CLK_REQ_EXTTS:
 		if (on)
-			return igc_extts_enable(igc, &rq->extts);
-		igc_extts_disable(igc, &rq->extts);
+			return igc_extts_enable(igc, &rq->extts, false);
+		igc_extts_disable(igc, &rq->extts, false);
 		return 0;
 
 	case PTP_CLK_REQ_PEROUT:
@@ -1277,6 +1307,7 @@ void igc_ptp_init(struct igc_adapter *adapter)
 		adapter->ptp_caps.getcyclesx64 = igc_ptp_getcyclesx64;
 		adapter->ptp_caps.settime64 = igc_ptp_settime_i225;
 		adapter->ptp_caps.enable = igc_ptp_feature_enable_i225;
+		adapter->ptp_caps.enable_extts_cycles = igc_ptp_enable_extts_cycles;
 		adapter->ptp_caps.pps = 1;
 		adapter->ptp_caps.pin_config = adapter->sdp_config;
 		adapter->ptp_caps.n_ext_ts = IGC_N_EXTTS;

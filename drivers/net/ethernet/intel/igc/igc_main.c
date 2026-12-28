@@ -5566,18 +5566,19 @@ igc_features_check(struct sk_buff *skb, struct net_device *dev,
 
 static void igc_aux_event(struct igc_adapter *adapter, int unit)
 {
-	struct ptp_clock_event event = { .type = PTP_CLOCK_EXTTS };
 	struct igc_aux *aux = &adapter->aux[unit];
 	struct igc_hw *hw = &adapter->hw;
+	struct ptp_clock_event event;
 	u32 sec, nsec;
 
-	nsec = rd32(IGC_AUXSTMPL(unit));
+	nsec = rd32(IGC_AUXSTMPL(unit)) & IGC_AUXSTMPL_NSEC_MASK;
 	sec = rd32(IGC_AUXSTMPH(unit));
 
 	/* Drop a timestamp left over from before the unit was disabled. */
 	if (!aux->enabled)
 		return;
 
+	event.type = aux->cycles ? PTP_CLOCK_EXTTS_CYCLES : PTP_CLOCK_EXTTS;
 	event.index = aux->channel;
 	event.timestamp = (u64)sec * NSEC_PER_SEC + nsec;
 	ptp_clock_event(adapter->ptp_clock, &event);
