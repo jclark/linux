@@ -5611,18 +5611,20 @@ static void igc_tsync_interrupt(struct igc_adapter *adapter)
 	}
 
 	if (tsicr & IGC_TSICR_AUTT0) {
-		nsec = rd32(IGC_AUXSTMPL0);
+		nsec = rd32(IGC_AUXSTMPL0) & IGC_AUXSTMPL_NSEC_MASK;
 		sec  = rd32(IGC_AUXSTMPH0);
-		event.type = PTP_CLOCK_EXTTS;
+		event.type = adapter->aux[0].cycles ?
+			     PTP_CLOCK_EXTTS_CYCLES : PTP_CLOCK_EXTTS;
 		event.index = adapter->aux[0].channel;
 		event.timestamp = sec * NSEC_PER_SEC + nsec;
 		ptp_clock_event(adapter->ptp_clock, &event);
 	}
 
 	if (tsicr & IGC_TSICR_AUTT1) {
-		nsec = rd32(IGC_AUXSTMPL1);
+		nsec = rd32(IGC_AUXSTMPL1) & IGC_AUXSTMPL_NSEC_MASK;
 		sec  = rd32(IGC_AUXSTMPH1);
-		event.type = PTP_CLOCK_EXTTS;
+		event.type = adapter->aux[1].cycles ?
+			     PTP_CLOCK_EXTTS_CYCLES : PTP_CLOCK_EXTTS;
 		event.index = adapter->aux[1].channel;
 		event.timestamp = sec * NSEC_PER_SEC + nsec;
 		ptp_clock_event(adapter->ptp_clock, &event);
