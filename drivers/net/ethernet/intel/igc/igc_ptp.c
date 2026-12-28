@@ -244,12 +244,14 @@ static void igc_pin_extts(struct igc_adapter *igc, int chan, int pin)
 }
 
 /* Find the unit capturing a channel or, to enable it, a free one */
-static int igc_find_aux(struct igc_adapter *igc, unsigned int channel, int on)
+static int igc_find_aux(struct igc_adapter *igc, unsigned int channel,
+			bool cycles, int on)
 {
 	int i, unit = -1;
 
 	for (i = 0; i < IGC_N_EXTTS; i++) {
-		if (igc->aux[i].enabled && igc->aux[i].channel == channel)
+		if (igc->aux[i].enabled && igc->aux[i].channel == channel &&
+		    igc->aux[i].cycles == cycles)
 			return i;
 		if (on && !igc->aux[i].enabled && unit < 0)
 			unit = i;
@@ -259,9 +261,9 @@ static int igc_find_aux(struct igc_adapter *igc, unsigned int channel, int on)
 }
 
 static int igc_extts_enable(struct igc_adapter *igc,
-			    struct ptp_clock_request *rq, int on)
+			    struct ptp_clock_request *rq, bool cycles, int on)
 {
-	u32 tsim, tsauxc, tsauxc_mask, tsim_mask;
+	u32 tsim, tsauxc, tsauxc_mask, tsim_mask, auxstmpl;
 	struct igc_hw *hw = &igc->hw;
 	unsigned long flags;
 	int pin = -1, unit;
@@ -280,7 +282,7 @@ static int igc_extts_enable(struct igc_adapter *igc,
 	}
 
 	spin_lock_irqsave(&igc->tmreg_lock, flags);
-	unit = igc_find_aux(igc, rq->extts.index, on);
+	unit = igc_find_aux(igc, rq->extts.index, cycles, on);
 	if (unit < 0) {
 		spin_unlock_irqrestore(&igc->tmreg_lock, flags);
 		return on ? -EBUSY : 0;
@@ -288,14 +290,18 @@ static int igc_extts_enable(struct igc_adapter *igc,
 	if (unit == 1) {
 		tsauxc_mask = IGC_TSAUXC_EN_TS1;
 		tsim_mask = IGC_TSICR_AUTT1;
+		auxstmpl = IGC_AUXSTMPL1;
 	} else {
 		tsauxc_mask = IGC_TSAUXC_EN_TS0;
 		tsim_mask = IGC_TSICR_AUTT0;
+		auxstmpl = IGC_AUXSTMPL0;
 	}
 	tsauxc = rd32(IGC_TSAUXC);
 	tsim = rd32(IGC_TSIM);
 	if (on) {
 		igc_pin_extts(igc, unit, pin);
+		wr32(auxstmpl, cycles ? IGC_AUX_IO_TIMER_SEL_SYSTIM1 :
+					IGC_AUX_IO_TIMER_SEL_SYSTIM0);
 		tsauxc |= tsauxc_mask;
 		tsim |= tsim_mask;
 	} else {
@@ -303,11 +309,21 @@ static int igc_extts_enable(struct igc_adapter *igc,
 		tsim &= ~tsim_mask;
 	}
 	igc->aux[unit].enabled = on;
+	igc->aux[unit].cycles = cycles;
 	igc->aux[unit].channel = rq->extts.index;
 	wr32(IGC_TSAUXC, tsauxc);
 	wr32(IGC_TSIM, tsim);
 	spin_unlock_irqrestore(&igc->tmreg_lock, flags);
 	return 0;
+}
+
+static int igc_ptp_enable_extts_cycles(struct ptp_clock_info *ptp,
+				       struct ptp_clock_request *rq, int on)
+{
+	struct igc_adapter *igc =
+		container_of(ptp, struct igc_adapter, ptp_caps);
+
+	return igc_extts_enable(igc, rq, true, on);
 }
 
 static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
@@ -324,7 +340,7 @@ static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_EXTTS:
-		return igc_extts_enable(igc, rq, on);
+		return igc_extts_enable(igc, rq, false, on);
 
 	case PTP_CLK_REQ_PEROUT:
 		if (on) {
@@ -1222,6 +1238,7 @@ void igc_ptp_init(struct igc_adapter *adapter)
 		adapter->ptp_caps.getcyclesx64 = igc_ptp_getcyclesx64;
 		adapter->ptp_caps.settime64 = igc_ptp_settime_i225;
 		adapter->ptp_caps.enable = igc_ptp_feature_enable_i225;
+		adapter->ptp_caps.enable_extts_cycles = igc_ptp_enable_extts_cycles;
 		adapter->ptp_caps.pps = 1;
 		adapter->ptp_caps.pin_config = adapter->sdp_config;
 		adapter->ptp_caps.n_ext_ts = IGC_N_EXTTS;

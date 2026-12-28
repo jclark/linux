@@ -208,6 +208,7 @@ struct igc_ring {
 /* Use of an auxiliary timestamp unit */
 struct igc_aux {
 	bool enabled;
+	bool cycles;	/* capture SYSTIM1 rather than SYSTIM0 */
 	u8 channel;
 };
 
