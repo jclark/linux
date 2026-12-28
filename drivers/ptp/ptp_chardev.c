@@ -21,7 +21,7 @@
 static bool extts_shared(struct ptp_clock *ptp, struct ptp_clock *phc,
 			 unsigned int chan)
 {
-	if (ptp != phc && test_bit(chan, phc->extts_enabled))
+	if (ptp != phc && !phc->has_cycles && test_bit(chan, phc->extts_enabled))
 		return true;
 
 	return ptp_vclock_extts_enabled(phc, chan, ptp);
@@ -36,10 +36,15 @@ static int extts_enable(struct ptp_clock *ptp, struct ptp_clock *phc,
 	unsigned int chan = req->extts.index;
 	int err;
 
-	if (extts_shared(ptp, phc, chan)) {
+	if (ptp == phc && phc->has_cycles) {
+		/* Virtual clocks use a separate capture, of the cycle counter. */
+		err = info->enable(info, req, enable);
+	} else if (extts_shared(ptp, phc, chan)) {
 		err = enable && flags != phc->extts_flags[chan] ? -EBUSY : 0;
 	} else {
-		err = info->enable(info, req, enable);
+		err = phc->has_cycles ?
+		      info->enable_extts_cycles(info, req, enable) :
+		      info->enable(info, req, enable);
 		if (!err)
 			phc->extts_flags[chan] = flags;
 	}

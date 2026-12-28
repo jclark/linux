@@ -110,6 +110,8 @@ bool ptp_vclock_extts_event(struct ptp_clock *phc,
 	bool delivered = false;
 	int idx;
 
+	ev.type = PTP_CLOCK_EXTTS;
+
 	idx = srcu_read_lock(&vclock_srcu);
 	hlist_for_each_entry_srcu(vclock, &phc->vclocks, pclock_node,
 				  srcu_read_lock_held(&vclock_srcu)) {
@@ -315,7 +317,7 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 	vclock->pclock = pclock;
 	vclock->info = ptp_vclock_info;
 	/* Timestamps must come from the counter that virtual clocks run on. */
-	if (!pclock->has_cycles &&
+	if ((!pclock->has_cycles || pclock->info->enable_extts_cycles) &&
 	    !(pclock->info->supported_extts_flags & PTP_EXT_OFFSET)) {
 		vclock->info.n_ext_ts = pclock->info->n_ext_ts;
 		vclock->info.supported_extts_flags =
