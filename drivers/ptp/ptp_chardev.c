@@ -53,6 +53,11 @@ void ptp_disable_all_events(struct ptp_clock *ptp)
 	struct ptp_clock_info *info = ptp->info;
 	unsigned int i;
 
+	if (ptp->is_virtual_clock) {
+		ptp_extts_release(ptp);
+		return;
+	}
+
 	mutex_lock(&ptp->pincfg_mux);
 	/* Disable any pins that may raise EXTTS events */
 	for (i = 0; i < info->n_pins; i++)
@@ -105,6 +110,9 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	default:
 		return -EINVAL;
 	}
+
+	if ((pin1 && ptp_extts_busy(ptp, pin1)) || ptp_extts_busy(ptp, pin2))
+		return -EBUSY;
 
 	if (info->verify(info, pin, func, chan)) {
 		pr_err("driver cannot use function %u and channel %u on pin %u\n",

@@ -260,6 +260,11 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 
 	vclock->pclock = pclock;
 	vclock->info = ptp_vclock_info;
+	if (pclock->extts_chans) {
+		vclock->info.n_ext_ts = pclock->info->n_ext_ts;
+		vclock->info.supported_extts_flags =
+			pclock->info->supported_extts_flags;
+	}
 	if (pclock->info->getcyclesx64)
 		vclock->info.gettimex64 = ptp_vclock_gettimex;
 	else

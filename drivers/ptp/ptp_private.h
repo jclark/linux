@@ -158,10 +158,13 @@ extern const struct class ptp_class;
 int ptp_extts_init(struct ptp_clock *ptp);
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		     int on);
+void ptp_extts_release(struct ptp_clock *ptp);
+bool ptp_extts_event(struct ptp_clock *phc, struct ptp_clock_event *event);
 
 /* caller must hold the PHC's pincfg_mux */
 int __ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		       int on);
+bool ptp_extts_busy(struct ptp_clock *phc, struct ptp_pin_desc *pin);
 
 /*
  * see ptp_chardev.c
