@@ -41,6 +41,12 @@ struct timestamp_event_queue {
 	struct debugfs_u32_array dfs_bitmap;
 };
 
+/* A clock's use of an external timestamp channel */
+struct ptp_extts_user {
+	struct hlist_node node;		/* on the channel's list if enabled */
+	struct ptp_clock *clock;
+};
+
 struct ptp_clock {
 	struct posix_clock clock;
 	struct device dev;
@@ -67,6 +73,8 @@ struct ptp_clock {
 	struct mutex n_vclocks_mux; /* protect concurrent n_vclocks access */
 	bool is_virtual_clock;
 	bool has_cycles;
+	struct ptp_extts_user *extts; /* this clock's use of each channel */
+	struct ptp_extts_chan *extts_chans; /* PHC only */
 	struct dentry *debugfs_root;
 };
 
@@ -141,6 +149,18 @@ static inline bool ptp_clock_freerun(struct ptp_clock *ptp)
 }
 
 extern const struct class ptp_class;
+
+/*
+ * see ptp_extts.c
+ */
+
+int ptp_extts_init(struct ptp_clock *ptp);
+int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
+		     int on);
+
+/* caller must hold the PHC's pincfg_mux */
+int __ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
+		       int on);
 
 /*
  * see ptp_chardev.c

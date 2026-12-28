@@ -60,7 +60,7 @@ static ssize_t extts_enable_store(struct device *dev,
 	if (req.extts.index >= ops->n_ext_ts)
 		goto out;
 
-	err = ops->enable(ops, &req, enable ? 1 : 0);
+	err = ptp_extts_enable(ptp, &req, enable ? 1 : 0);
 	if (err)
 		goto out;
 
