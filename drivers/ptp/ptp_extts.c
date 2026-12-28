@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * External timestamp requests on PTP clocks
+ */
+#include <linux/slab.h>
+
+#include "ptp_private.h"
+
+/* State of an external timestamp channel, protected by pincfg_mux */
+struct ptp_extts_channel {
+	unsigned int flags;	/* flags of the last successful enable */
+	bool phc_enabled;	/* the PHC has requested timestamps */
+};
+
+int ptp_extts_init(struct ptp_clock *ptp)
+{
+	struct ptp_clock_info *info = ptp->info;
+
+	/* Virtual clocks need timestamps in the domain of their time base. */
+	if (ptp->has_cycles || !info->n_ext_ts ||
+	    (info->supported_extts_flags & PTP_EXT_OFFSET))
+		return 0;
+
+	ptp->extts = kcalloc(info->n_ext_ts, sizeof(*ptp->extts), GFP_KERNEL);
+	if (!ptp->extts)
+		return -ENOMEM;
+
+	return 0;
+}
+
+static struct ptp_extts_channel *ptp_extts_channel(struct ptp_clock *ptp,
+						   unsigned int index)
+{
+	if (!ptp->extts || index >= ptp->info->n_ext_ts)
+		return NULL;
+
+	return &ptp->extts[index];
+}
+
+int ptp_extts_enable_locked(struct ptp_clock *ptp,
+			    struct ptp_clock_request *req, bool on)
+{
+	struct ptp_extts_channel *ch = ptp_extts_channel(ptp, req->extts.index);
+	struct ptp_clock_info *info = ptp->info;
+	int err;
+
+	lockdep_assert_held(&ptp->pincfg_mux);
+
+	err = info->enable(info, req, on);
+	if (!ch)
+		return err;
+
+	/* Forget the request even if the driver fails to disable it, so that
+	 * the next user of the channel programs the hardware again.
+	 */
+	if (!on) {
+		ch->phc_enabled = false;
+	} else if (!err) {
+		ch->flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
+		ch->phc_enabled = true;
+	}
+
+	return err;
+}
+
+int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
+		     bool on)
+{
+	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &ptp->pincfg_mux)
+		return ptp_extts_enable_locked(ptp, req, on);
+}

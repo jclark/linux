@@ -17,9 +17,10 @@
 
 #include "ptp_private.h"
 
-static int ptp_disable_pinfunc(struct ptp_clock_info *ops,
+static int ptp_disable_pinfunc(struct ptp_clock *ptp,
 			       enum ptp_pin_function func, unsigned int chan)
 {
+	struct ptp_clock_info *ops = ptp->info;
 	struct ptp_clock_request rq;
 	int err = 0;
 
@@ -31,7 +32,7 @@ static int ptp_disable_pinfunc(struct ptp_clock_info *ops,
 	case PTP_PF_EXTTS:
 		rq.type = PTP_CLK_REQ_EXTTS;
 		rq.extts.index = chan;
-		err = ops->enable(ops, &rq, 0);
+		err = ptp_extts_enable_locked(ptp, &rq, false);
 		break;
 	case PTP_PF_PEROUT:
 		rq.type = PTP_CLK_REQ_PEROUT;
@@ -56,7 +57,7 @@ void ptp_disable_all_events(struct ptp_clock *ptp)
 	/* Disable any pins that may raise EXTTS events */
 	for (i = 0; i < info->n_pins; i++)
 		if (info->pin_config[i].func == PTP_PF_EXTTS)
-			ptp_disable_pinfunc(info, info->pin_config[i].func,
+			ptp_disable_pinfunc(ptp, info->pin_config[i].func,
 					    info->pin_config[i].chan);
 
 	/* Disable the PPS event if the driver has PPS support */
@@ -115,7 +116,7 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	 * channel.
 	 */
 	if (pin1) {
-		ptp_disable_pinfunc(info, func, chan);
+		ptp_disable_pinfunc(ptp, func, chan);
 		pin1->func = PTP_PF_NONE;
 		pin1->chan = 0;
 	}
@@ -123,7 +124,7 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	/* Disable whatever function was previously assigned to the requested
 	 * pin.
 	 */
-	ptp_disable_pinfunc(info, pin2->func, pin2->chan);
+	ptp_disable_pinfunc(ptp, pin2->func, pin2->chan);
 	pin2->func = func;
 	pin2->chan = chan;
 
@@ -240,8 +241,8 @@ static long ptp_extts_request(struct ptp_clock *ptp, unsigned int cmd, void __us
 	if (req.extts.flags & ~supported_extts_flags)
 		return -EOPNOTSUPP;
 
-	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &ptp->pincfg_mux)
-		return ops->enable(ops, &req, req.extts.flags & PTP_ENABLE_FEATURE ? 1 : 0);
+	return ptp_extts_enable(ptp, &req,
+				req.extts.flags & PTP_ENABLE_FEATURE);
 }
 
 static long ptp_perout_request(struct ptp_clock *ptp, unsigned int cmd, void __user *arg)
