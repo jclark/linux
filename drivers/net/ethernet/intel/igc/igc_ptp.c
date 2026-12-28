@@ -243,6 +243,33 @@ static void igc_pin_extts(struct igc_adapter *igc, int chan, int pin)
 	wr32(IGC_CTRL_EXT, ctrl_ext);
 }
 
+static void igc_config_extts(struct igc_adapter *igc, int chan)
+{
+	u32 tsim, tsauxc, tsauxc_mask, tsim_mask;
+	struct igc_hw *hw = &igc->hw;
+
+	if (chan == 1) {
+		tsauxc_mask = IGC_TSAUXC_EN_TS1;
+		tsim_mask = IGC_TSICR_AUTT1;
+	} else {
+		tsauxc_mask = IGC_TSAUXC_EN_TS0;
+		tsim_mask = IGC_TSICR_AUTT0;
+	}
+
+	tsauxc = rd32(IGC_TSAUXC);
+	tsim = rd32(IGC_TSIM);
+	if (igc->extts[chan].enabled) {
+		igc_pin_extts(igc, chan, igc->extts[chan].pin);
+		tsauxc |= tsauxc_mask;
+		tsim |= tsim_mask;
+	} else {
+		tsauxc &= ~tsauxc_mask;
+		tsim &= ~tsim_mask;
+	}
+	wr32(IGC_TSAUXC, tsauxc);
+	wr32(IGC_TSIM, tsim);
+}
+
 static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 				       struct ptp_clock_request *rq, int on)
 {
@@ -269,26 +296,10 @@ static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 			if (pin < 0)
 				return -EBUSY;
 		}
-		if (rq->extts.index == 1) {
-			tsauxc_mask = IGC_TSAUXC_EN_TS1;
-			tsim_mask = IGC_TSICR_AUTT1;
-		} else {
-			tsauxc_mask = IGC_TSAUXC_EN_TS0;
-			tsim_mask = IGC_TSICR_AUTT0;
-		}
 		spin_lock_irqsave(&igc->tmreg_lock, flags);
-		tsauxc = rd32(IGC_TSAUXC);
-		tsim = rd32(IGC_TSIM);
-		if (on) {
-			igc_pin_extts(igc, rq->extts.index, pin);
-			tsauxc |= tsauxc_mask;
-			tsim |= tsim_mask;
-		} else {
-			tsauxc &= ~tsauxc_mask;
-			tsim &= ~tsim_mask;
-		}
-		wr32(IGC_TSAUXC, tsauxc);
-		wr32(IGC_TSIM, tsim);
+		igc->extts[rq->extts.index].enabled = on;
+		igc->extts[rq->extts.index].pin = pin;
+		igc_config_extts(igc, rq->extts.index);
 		spin_unlock_irqrestore(&igc->tmreg_lock, flags);
 		return 0;
 
@@ -1316,6 +1327,7 @@ void igc_ptp_reset(struct igc_adapter *adapter)
 	u32 cycle_ctrl, ctrl, stat;
 	unsigned long flags;
 	u32 timadj;
+	int i;
 
 	if (!(adapter->ptp_flags & IGC_PTP_ENABLED))
 		return;
@@ -1375,6 +1387,10 @@ void igc_ptp_reset(struct igc_adapter *adapter)
 	/* Re-initialize the timer. */
 	if (hw->mac.type == igc_i225) {
 		igc_ptp_time_restore(adapter);
+		for (i = 0; i < IGC_N_EXTTS; i++) {
+			if (adapter->extts[i].enabled)
+				igc_config_extts(adapter, i);
+		}
 	} else {
 		timecounter_init(&adapter->tc, &adapter->cc,
 				 ktime_to_ns(ktime_get_real()));

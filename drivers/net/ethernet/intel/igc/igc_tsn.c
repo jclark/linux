@@ -458,10 +458,18 @@ static int igc_tsn_enable_offload(struct igc_adapter *adapter)
 	u32 tqavctrl, baset_l, baset_h;
 	u32 sec, nsec, cycle;
 	ktime_t base_time, systim;
+	unsigned long flags;
 	u32 frag_size_mult;
+	u32 tsauxc;
 	int i;
 
-	wr32(IGC_TSAUXC, 0);
+	/* Keep external timestamps enabled */
+	spin_lock_irqsave(&adapter->tmreg_lock, flags);
+	tsauxc = rd32(IGC_TSAUXC);
+	tsauxc &= IGC_TSAUXC_EN_TS0 | IGC_TSAUXC_EN_TS1;
+	wr32(IGC_TSAUXC, tsauxc);
+	spin_unlock_irqrestore(&adapter->tmreg_lock, flags);
+
 	wr32(IGC_DTXMXPKTSZ, IGC_DTXMXPKTSZ_TSN);
 	wr32(IGC_TXPBS, IGC_TXPBSIZE_TSN);
 

@@ -321,6 +321,10 @@ struct igc_adapter {
 	unsigned int ptp_flags;
 	/* System time value lock */
 	spinlock_t tmreg_lock;
+	struct {
+		bool enabled;
+		int pin;
+	} extts[IGC_N_EXTTS]; /* Restored on reset; protected by tmreg_lock */
 	/* Free-running timer lock */
 	spinlock_t free_timer_lock;
 	struct cyclecounter cc;
