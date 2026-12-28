@@ -180,6 +180,8 @@ void ptp_extts_release(struct ptp_clock *ptp);
 bool ptp_extts_pin_busy(struct ptp_clock *ptp, const struct ptp_pin_desc *pin);
 
 void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
+void ptp_extts_cycles_event(struct ptp_clock *ptp,
+			    struct ptp_clock_event *event);
 
 /*
  * see ptp_chardev.c

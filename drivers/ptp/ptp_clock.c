@@ -589,6 +589,10 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 		ptp_extts_event(ptp, event);
 		break;
 
+	case PTP_CLOCK_EXTTS_CYCLES:
+		ptp_extts_cycles_event(ptp, event);
+		break;
+
 	case PTP_CLOCK_EXTOFF:
 		ptp_queue_event(ptp, event);
 		break;
