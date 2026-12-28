@@ -220,6 +220,7 @@ static void ptp_clock_release(struct device *dev)
 	ptp_cleanup_pin_groups(ptp);
 	kfree(ptp->vclock_index);
 	bitmap_free(ptp->extts_enabled);
+	kfree(ptp->extts_flags);
 	mutex_destroy(&ptp->pincfg_mux);
 	mutex_destroy(&ptp->n_vclocks_mux);
 	/* Delete first entry */
@@ -349,9 +350,12 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 
 	if (info->n_ext_ts > 0) {
 		ptp->extts_enabled = bitmap_zalloc(info->n_ext_ts, GFP_KERNEL);
-		if (!ptp->extts_enabled) {
+		ptp->extts_flags = kcalloc(info->n_ext_ts,
+					   sizeof(*ptp->extts_flags),
+					   GFP_KERNEL);
+		if (!ptp->extts_enabled || !ptp->extts_flags) {
 			err = -ENOMEM;
-			goto no_extts_bitmap;
+			goto no_slot;
 		}
 	}
 
@@ -503,7 +507,7 @@ no_memory_queue:
 	xa_erase(&ptp_clocks_map, index);
 no_slot:
 	bitmap_free(ptp->extts_enabled);
-no_extts_bitmap:
+	kfree(ptp->extts_flags);
 	kfree(ptp);
 no_memory:
 	return ERR_PTR(err);
@@ -572,6 +576,9 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 		break;
 
 	case PTP_CLOCK_EXTTS:
+		if (!ptp_vclock_extts_event(ptp, event))
+			break;
+		fallthrough;
 	case PTP_CLOCK_EXTOFF:
 		/* Enqueue timestamp on selected queues */
 		spin_lock_irqsave(&ptp->tsevqs_lock, flags);

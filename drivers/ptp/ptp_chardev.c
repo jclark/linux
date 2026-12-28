@@ -17,20 +17,66 @@
 
 #include "ptp_private.h"
 
+/* Is a clock other than @ptp using the capture that @ptp would use? */
+static bool extts_shared(struct ptp_clock *ptp, struct ptp_clock *phc,
+			 unsigned int chan)
+{
+	if (ptp != phc && test_bit(chan, phc->extts_enabled))
+		return true;
+
+	return ptp_vclock_extts_enabled(phc, chan, ptp);
+}
+
+/* Caller must hold the PHC's pincfg_mux. */
+static int extts_enable(struct ptp_clock *ptp, struct ptp_clock *phc,
+			struct ptp_clock_request *req, bool enable)
+{
+	unsigned int flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
+	struct ptp_clock_info *info = phc->info;
+	unsigned int chan = req->extts.index;
+	int err;
+
+	if (extts_shared(ptp, phc, chan)) {
+		err = enable && flags != phc->extts_flags[chan] ? -EBUSY : 0;
+	} else {
+		err = info->enable(info, req, enable);
+		if (!err)
+			phc->extts_flags[chan] = flags;
+	}
+	if (!err)
+		assign_bit(chan, ptp->extts_enabled, enable);
+
+	return err;
+}
+
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		     bool enable)
 {
 	struct ptp_clock_info *info = ptp->info;
 	unsigned int chan = req->extts.index;
+	struct ptp_vclock *vclock;
+	struct ptp_clock *phc;
 	int err;
 
 	lockdep_assert_held(&ptp->pincfg_mux);
 	if (info->n_ext_ts <= 0 || chan >= info->n_ext_ts)
 		return -EINVAL;
 
-	err = info->enable(info, req, enable);
-	if (!err)
-		__assign_bit(chan, ptp->extts_enabled, enable);
+	if (!ptp->is_virtual_clock)
+		return extts_enable(ptp, ptp, req, enable);
+
+	if (!enable && !test_bit(chan, ptp->extts_enabled))
+		return 0;
+
+	/* Other clocks must be able to see that this one uses the channel. */
+	vclock = info_to_vclock(info);
+	if (enable && hlist_unhashed_lockless(&vclock->pclock_node))
+		return -EBUSY;
+
+	phc = vclock->pclock;
+	mutex_lock_nested(&phc->pincfg_mux, SINGLE_DEPTH_NESTING);
+	err = extts_enable(ptp, phc, req, enable);
+	mutex_unlock(&phc->pincfg_mux);
 
 	return err;
 }
@@ -88,7 +134,7 @@ void ptp_disable_all_events(struct ptp_clock *ptp)
 	if (info->n_ext_ts > 0) {
 		for_each_set_bit(chan, ptp->extts_enabled, info->n_ext_ts) {
 			req.extts.index = chan;
-			info->enable(info, &req, 0);
+			ptp_extts_enable(ptp, &req, false);
 		}
 	}
 
@@ -98,6 +144,13 @@ void ptp_disable_all_events(struct ptp_clock *ptp)
 		info->enable(info, &req, 0);
 	}
 	mutex_unlock(&ptp->pincfg_mux);
+}
+
+/* Does a virtual clock depend on this pin? */
+static bool ptp_pin_busy(struct ptp_clock *ptp, struct ptp_pin_desc *pin)
+{
+	return pin->func == PTP_PF_EXTTS &&
+	       ptp_vclock_extts_enabled(ptp, pin->chan, NULL);
 }
 
 int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
@@ -137,6 +190,9 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	default:
 		return -EINVAL;
 	}
+
+	if ((pin1 && ptp_pin_busy(ptp, pin1)) || ptp_pin_busy(ptp, pin2))
+		return -EBUSY;
 
 	if (info->verify(info, pin, func, chan)) {
 		pr_err("driver cannot use function %u and channel %u on pin %u\n",

@@ -29,6 +29,7 @@ static void ptp_vclock_hash_add(struct ptp_vclock *vclock)
 
 	hlist_add_head_rcu(&vclock->vclock_hash_node,
 			   &vclock_hash[vclock->clock->index % HASH_SIZE(vclock_hash)]);
+	hlist_add_head_rcu(&vclock->pclock_node, &vclock->pclock->vclocks);
 
 	spin_unlock(&vclock_hash_lock);
 }
@@ -38,6 +39,7 @@ static void ptp_vclock_hash_del(struct ptp_vclock *vclock)
 	spin_lock(&vclock_hash_lock);
 
 	hlist_del_init_rcu(&vclock->vclock_hash_node);
+	hlist_del_init_rcu(&vclock->pclock_node);
 
 	spin_unlock(&vclock_hash_lock);
 
@@ -69,6 +71,58 @@ u64 ptp_vclock_convert(struct ptp_vclock *vclock, u64 cycles)
 	spin_unlock_irqrestore(&vclock->tc_lock, flags);
 
 	return ns;
+}
+
+static bool vclock_extts_enabled(struct ptp_vclock *vclock, unsigned int chan)
+{
+	return chan < vclock->info.n_ext_ts &&
+	       test_bit(chan, vclock->clock->extts_enabled);
+}
+
+/* Has any virtual clock, other than @except, enabled the channel? */
+bool ptp_vclock_extts_enabled(struct ptp_clock *phc, unsigned int chan,
+			      struct ptp_clock *except)
+{
+	struct ptp_vclock *vclock;
+	bool enabled = false;
+	int idx;
+
+	idx = srcu_read_lock(&vclock_srcu);
+	hlist_for_each_entry_srcu(vclock, &phc->vclocks, pclock_node,
+				  srcu_read_lock_held(&vclock_srcu)) {
+		if (vclock->clock != except &&
+		    vclock_extts_enabled(vclock, chan)) {
+			enabled = true;
+			break;
+		}
+	}
+	srcu_read_unlock(&vclock_srcu, idx);
+
+	return enabled;
+}
+
+/* Give an event to virtual clocks. Return true if the PHC should get it too. */
+bool ptp_vclock_extts_event(struct ptp_clock *phc,
+			    struct ptp_clock_event *event)
+{
+	struct ptp_clock_event ev = *event;
+	struct ptp_vclock *vclock;
+	bool delivered = false;
+	int idx;
+
+	idx = srcu_read_lock(&vclock_srcu);
+	hlist_for_each_entry_srcu(vclock, &phc->vclocks, pclock_node,
+				  srcu_read_lock_held(&vclock_srcu)) {
+		if (!vclock_extts_enabled(vclock, event->index))
+			continue;
+		ev.timestamp = ptp_vclock_convert(vclock, event->timestamp);
+		ptp_clock_event(vclock->clock, &ev);
+		delivered = true;
+	}
+	srcu_read_unlock(&vclock_srcu, idx);
+
+	/* Otherwise the PHC gets whatever the driver reports. */
+	return !delivered || test_bit(event->index, phc->extts_enabled);
 }
 
 static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
@@ -260,6 +314,13 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 
 	vclock->pclock = pclock;
 	vclock->info = ptp_vclock_info;
+	/* Timestamps must come from the counter that virtual clocks run on. */
+	if (!pclock->has_cycles &&
+	    !(pclock->info->supported_extts_flags & PTP_EXT_OFFSET)) {
+		vclock->info.n_ext_ts = pclock->info->n_ext_ts;
+		vclock->info.supported_extts_flags =
+			pclock->info->supported_extts_flags;
+	}
 	if (pclock->info->getcyclesx64)
 		vclock->info.gettimex64 = ptp_vclock_gettimex;
 	else
@@ -272,6 +333,7 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 		 pclock->index);
 
 	INIT_HLIST_NODE(&vclock->vclock_hash_node);
+	INIT_HLIST_NODE(&vclock->pclock_node);
 
 	mutex_init(&vclock->lock);
 	spin_lock_init(&vclock->tc_lock);

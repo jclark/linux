@@ -52,7 +52,8 @@ struct ptp_clock {
 	struct list_head tsevqs; /* timestamp fifo list */
 	spinlock_t tsevqs_lock; /* protects tsevqs from concurrent access */
 	struct mutex pincfg_mux; /* protects pin configuration and enable state */
-	unsigned long *extts_enabled;
+	unsigned long *extts_enabled; /* written under the PHC's pincfg_mux */
+	unsigned int *extts_flags; /* flags of each capture shared with vclocks */
 	wait_queue_head_t tsev_wq;
 	int defunct; /* tells readers to go away when clock is being removed */
 	struct device_attribute *pin_dev_attr;
@@ -66,6 +67,7 @@ struct ptp_clock {
 	unsigned int n_vclocks;
 	int *vclock_index;
 	struct mutex n_vclocks_mux; /* protect concurrent n_vclocks access */
+	struct hlist_head vclocks; /* for event delivery, under SRCU */
 	bool is_virtual_clock;
 	bool has_cycles;
 	struct dentry *debugfs_root;
@@ -80,6 +82,7 @@ struct ptp_vclock {
 	struct ptp_clock_info info;
 	struct ptp_clock *clock;
 	struct hlist_node vclock_hash_node;
+	struct hlist_node pclock_node;	/* on pclock->vclocks */
 	struct cyclecounter cc;
 	struct timecounter tc;
 	u64 cycles;
@@ -183,5 +186,9 @@ void ptp_vclock_remove_sysfs(struct ptp_clock *ptp);
 
 struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock);
 u64 ptp_vclock_convert(struct ptp_vclock *vclock, u64 cycles);
+bool ptp_vclock_extts_enabled(struct ptp_clock *phc, unsigned int chan,
+			      struct ptp_clock *except);
+bool ptp_vclock_extts_event(struct ptp_clock *phc,
+			    struct ptp_clock_event *event);
 void ptp_vclock_unregister(struct ptp_vclock *vclock);
 #endif
