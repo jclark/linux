@@ -58,9 +58,35 @@ static int ptp_vclock_sample(struct ptp_vclock *vclock)
 	return err;
 }
 
+/* Convert a captured cycle count to virtual clock time. Safe in interrupt
+ * context. The caller must keep the virtual clock alive.
+ */
+bool ptp_vclock_convert(struct ptp_vclock *vclock, u64 cycles, u64 *ns)
+{
+	struct timecounter *tc = &vclock->tc;
+	u64 half = tc->cc->mask / 2;
+	unsigned long flags;
+	bool valid;
+
+	spin_lock_irqsave(&vclock->tc_lock, flags);
+
+	/* timecounter_cyc2time() masks the distance from cycle_last, so it
+	 * only works for captures within half the counter range either way.
+	 */
+	valid = cycles - tc->cycle_last <= half ||
+		tc->cycle_last - cycles <= half;
+	if (valid)
+		*ns = timecounter_cyc2time(tc, cycles);
+
+	spin_unlock_irqrestore(&vclock->tc_lock, flags);
+
+	return valid && *ns <= KTIME_MAX;
+}
+
 static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
+	unsigned long flags;
 	s64 adj;
 	int err;
 
@@ -71,8 +97,10 @@ static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
 	if (!err) {
+		spin_lock_irqsave(&vclock->tc_lock, flags);
 		timecounter_read(&vclock->tc);
 		vclock->cc.mult = PTP_VCLOCK_CC_MULT + adj;
+		spin_unlock_irqrestore(&vclock->tc_lock, flags);
 	}
 	mutex_unlock(&vclock->lock);
 
@@ -82,10 +110,13 @@ static int ptp_vclock_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 static int ptp_vclock_adjtime(struct ptp_clock_info *ptp, s64 delta)
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
+	unsigned long flags;
 
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
+	spin_lock_irqsave(&vclock->tc_lock, flags);
 	timecounter_adjtime(&vclock->tc, delta);
+	spin_unlock_irqrestore(&vclock->tc_lock, flags);
 	mutex_unlock(&vclock->lock);
 
 	return 0;
@@ -95,13 +126,19 @@ static int ptp_vclock_gettime(struct ptp_clock_info *ptp,
 			      struct timespec64 *ts)
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
+	unsigned long flags;
+	u64 ns;
 	int err;
 
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
-	if (!err)
-		*ts = ns_to_timespec64(timecounter_read(&vclock->tc));
+	if (!err) {
+		spin_lock_irqsave(&vclock->tc_lock, flags);
+		ns = timecounter_read(&vclock->tc);
+		spin_unlock_irqrestore(&vclock->tc_lock, flags);
+		*ts = ns_to_timespec64(ns);
+	}
 	mutex_unlock(&vclock->lock);
 
 	return err;
@@ -134,13 +171,17 @@ static int ptp_vclock_settime(struct ptp_clock_info *ptp,
 {
 	struct ptp_vclock *vclock = info_to_vclock(ptp);
 	u64 ns = timespec64_to_ns(ts);
+	unsigned long flags;
 	int err;
 
 	if (mutex_lock_interruptible(&vclock->lock))
 		return -EINTR;
 	err = ptp_vclock_sample(vclock);
-	if (!err)
+	if (!err) {
+		spin_lock_irqsave(&vclock->tc_lock, flags);
 		timecounter_init(&vclock->tc, &vclock->cc, ns);
+		spin_unlock_irqrestore(&vclock->tc_lock, flags);
+	}
 	mutex_unlock(&vclock->lock);
 
 	return err;
@@ -247,6 +288,7 @@ struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock)
 	INIT_HLIST_NODE(&vclock->vclock_hash_node);
 
 	mutex_init(&vclock->lock);
+	spin_lock_init(&vclock->tc_lock);
 
 	err = ptp_vclock_sample(vclock);
 	if (err)

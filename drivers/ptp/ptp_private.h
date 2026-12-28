@@ -83,7 +83,11 @@ struct ptp_vclock {
 	struct cyclecounter cc;
 	struct timecounter tc;
 	u64 cycles;
-	struct mutex lock;	/* protects tc/cc and the cached sample */
+	/* The mutex protects the cached sample in cycles. Updates of tc and
+	 * cc.mult hold both locks, so either is enough to read them.
+	 */
+	struct mutex lock;
+	spinlock_t tc_lock;	/* for tc and cc.mult, see above */
 	/* Owned by the auxiliary worker. */
 	unsigned long retry_delay;
 	unsigned long refresh_deadline;
@@ -190,5 +194,6 @@ void ptp_cleanup_pin_groups(struct ptp_clock *ptp);
 void ptp_vclock_remove_sysfs(struct ptp_clock *ptp);
 
 struct ptp_vclock *ptp_vclock_register(struct ptp_clock *pclock);
+bool ptp_vclock_convert(struct ptp_vclock *vclock, u64 cycles, u64 *ns);
 void ptp_vclock_unregister(struct ptp_vclock *vclock);
 #endif
