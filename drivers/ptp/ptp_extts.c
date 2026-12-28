@@ -78,11 +78,143 @@ int ptp_extts_enable_locked(struct ptp_clock *ptp,
 	return err;
 }
 
+static void ptp_extts_attach(struct ptp_extts_channel *ch,
+			     struct ptp_vclock_extts *extts,
+			     struct ptp_clock *ptp)
+{
+	extts->clock = ptp;
+	hlist_add_head_rcu(&extts->node, &ch->vclocks);
+}
+
+static void ptp_extts_detach(struct ptp_vclock_extts *extts)
+{
+	hlist_del_init_rcu(&extts->node);
+	/* Queue no more events after returning. */
+	synchronize_rcu();
+}
+
+/* Does the PHC or a virtual clock other than this one use the channel? */
+static bool ptp_extts_has_other_users(struct ptp_extts_channel *ch,
+				      struct ptp_vclock_extts *extts)
+{
+	if (ch->phc_enabled)
+		return true;
+
+	return !hlist_empty(&ch->vclocks) &&
+	       !hlist_is_singular_node(&extts->node, &ch->vclocks);
+}
+
+static int ptp_extts_vclock_enable(struct ptp_clock *ptp,
+				   struct ptp_clock_request *req)
+{
+	struct ptp_vclock *vclock = info_to_vclock(ptp->info);
+	struct ptp_vclock_extts *extts = &vclock->extts[req->extts.index];
+	unsigned int flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
+	struct ptp_clock *pclock = vclock->pclock;
+	struct ptp_extts_channel *ch = &pclock->extts[req->extts.index];
+	int err;
+
+	/* Only a sole user can change the flags. */
+	if (flags != ch->flags && ptp_extts_has_other_users(ch, extts))
+		return -EBUSY;
+
+	if (!hlist_unhashed(&extts->node)) {
+		if (flags == ch->flags)
+			return 0;
+
+		err = pclock->info->enable(pclock->info, req, 1);
+		if (!err)
+			ch->flags = flags;
+		return err;
+	}
+
+	/* Attach first, so that an event reported before the driver returns
+	 * does not go to the PHC.
+	 */
+	ptp_extts_attach(ch, extts, ptp);
+	if (ptp_extts_has_other_users(ch, extts))
+		return 0;
+
+	err = pclock->info->enable(pclock->info, req, 1);
+	if (err) {
+		ptp_extts_detach(extts);
+		return err;
+	}
+
+	ch->flags = flags;
+	return 0;
+}
+
+static int ptp_extts_vclock_disable(struct ptp_clock *ptp,
+				    struct ptp_clock_request *req)
+{
+	struct ptp_vclock *vclock = info_to_vclock(ptp->info);
+	struct ptp_vclock_extts *extts = &vclock->extts[req->extts.index];
+	struct ptp_clock *pclock = vclock->pclock;
+	struct ptp_extts_channel *ch = &pclock->extts[req->extts.index];
+	int err;
+
+	if (hlist_unhashed(&extts->node))
+		return 0;
+
+	if (!ptp_extts_has_other_users(ch, extts)) {
+		err = pclock->info->enable(pclock->info, req, 0);
+		if (err)
+			return err;
+	}
+
+	ptp_extts_detach(extts);
+	return 0;
+}
+
+static int ptp_extts_vclock_request(struct ptp_clock *ptp,
+				    struct ptp_clock_request *req, bool on)
+{
+	struct ptp_clock *pclock = info_to_vclock(ptp->info)->pclock;
+
+	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &pclock->pincfg_mux) {
+		if (READ_ONCE(ptp->defunct))
+			return -ENODEV;
+		if (on)
+			return ptp_extts_vclock_enable(ptp, req);
+		return ptp_extts_vclock_disable(ptp, req);
+	}
+}
+
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 		     bool on)
 {
+	if (ptp->is_virtual_clock)
+		return ptp_extts_vclock_request(ptp, req, on);
+
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &ptp->pincfg_mux)
 		return ptp_extts_enable_locked(ptp, req, on);
+}
+
+void ptp_extts_release(struct ptp_clock *ptp)
+{
+	struct ptp_vclock *vclock = info_to_vclock(ptp->info);
+	struct ptp_clock *pclock = vclock->pclock;
+	unsigned int i;
+	int err;
+
+	mutex_lock(&pclock->pincfg_mux);
+	for (i = 0; i < ptp->info->n_ext_ts; i++) {
+		struct ptp_clock_request req = {
+			.type = PTP_CLK_REQ_EXTTS,
+			.extts.index = i,
+		};
+
+		err = ptp_extts_vclock_disable(ptp, &req);
+		if (!err)
+			continue;
+
+		/* The clock is going away, so detach it regardless. */
+		dev_warn(&pclock->dev, "failed to disable EXTTS channel %u: %d\n",
+			 i, err);
+		ptp_extts_detach(&vclock->extts[i]);
+	}
+	mutex_unlock(&pclock->pincfg_mux);
 }
 
 bool ptp_extts_pin_busy(struct ptp_clock *ptp, const struct ptp_pin_desc *pin)

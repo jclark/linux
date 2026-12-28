@@ -53,6 +53,11 @@ void ptp_disable_all_events(struct ptp_clock *ptp)
 	struct ptp_clock_info *info = ptp->info;
 	unsigned int i;
 
+	if (ptp->is_virtual_clock) {
+		ptp_extts_release(ptp);
+		return;
+	}
+
 	mutex_lock(&ptp->pincfg_mux);
 	/* Disable any pins that may raise EXTTS events */
 	for (i = 0; i < info->n_pins; i++)

@@ -97,6 +97,7 @@ struct ptp_vclock {
 	/* Owned by the auxiliary worker. */
 	unsigned long retry_delay;
 	unsigned long refresh_deadline;
+	struct ptp_vclock_extts extts[];	/* one per channel */
 };
 
 /*
@@ -171,6 +172,9 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 /* caller must hold pincfg_mux */
 int ptp_extts_enable_locked(struct ptp_clock *ptp,
 			    struct ptp_clock_request *req, bool on);
+
+/* Give up all the channels of a virtual clock that is going away */
+void ptp_extts_release(struct ptp_clock *ptp);
 
 /* caller must hold pincfg_mux */
 bool ptp_extts_pin_busy(struct ptp_clock *ptp, const struct ptp_pin_desc *pin);
