@@ -243,13 +243,28 @@ static void igc_pin_extts(struct igc_adapter *igc, int chan, int pin)
 	wr32(IGC_CTRL_EXT, ctrl_ext);
 }
 
+/* Find the unit capturing a channel or, to enable it, a free one */
+static int igc_find_aux(struct igc_adapter *igc, unsigned int channel, int on)
+{
+	int i, unit = -1;
+
+	for (i = 0; i < IGC_N_EXTTS; i++) {
+		if (igc->aux[i].enabled && igc->aux[i].channel == channel)
+			return i;
+		if (on && !igc->aux[i].enabled && unit < 0)
+			unit = i;
+	}
+
+	return unit;
+}
+
 static int igc_extts_enable(struct igc_adapter *igc,
 			    struct ptp_clock_request *rq, int on)
 {
 	u32 tsim, tsauxc, tsauxc_mask, tsim_mask;
 	struct igc_hw *hw = &igc->hw;
 	unsigned long flags;
-	int pin = -1;
+	int pin = -1, unit;
 
 	/* Reject requests failing to enable both edges. */
 	if ((rq->extts.flags & PTP_STRICT_FLAGS) &&
@@ -263,24 +278,32 @@ static int igc_extts_enable(struct igc_adapter *igc,
 		if (pin < 0)
 			return -EBUSY;
 	}
-	if (rq->extts.index == 1) {
+
+	spin_lock_irqsave(&igc->tmreg_lock, flags);
+	unit = igc_find_aux(igc, rq->extts.index, on);
+	if (unit < 0) {
+		spin_unlock_irqrestore(&igc->tmreg_lock, flags);
+		return on ? -EBUSY : 0;
+	}
+	if (unit == 1) {
 		tsauxc_mask = IGC_TSAUXC_EN_TS1;
 		tsim_mask = IGC_TSICR_AUTT1;
 	} else {
 		tsauxc_mask = IGC_TSAUXC_EN_TS0;
 		tsim_mask = IGC_TSICR_AUTT0;
 	}
-	spin_lock_irqsave(&igc->tmreg_lock, flags);
 	tsauxc = rd32(IGC_TSAUXC);
 	tsim = rd32(IGC_TSIM);
 	if (on) {
-		igc_pin_extts(igc, rq->extts.index, pin);
+		igc_pin_extts(igc, unit, pin);
 		tsauxc |= tsauxc_mask;
 		tsim |= tsim_mask;
 	} else {
 		tsauxc &= ~tsauxc_mask;
 		tsim &= ~tsim_mask;
 	}
+	igc->aux[unit].enabled = on;
+	igc->aux[unit].channel = rq->extts.index;
 	wr32(IGC_TSAUXC, tsauxc);
 	wr32(IGC_TSIM, tsim);
 	spin_unlock_irqrestore(&igc->tmreg_lock, flags);
