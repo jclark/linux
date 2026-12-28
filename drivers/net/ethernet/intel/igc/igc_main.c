@@ -5622,10 +5622,10 @@ static bool igc_service_tsync(struct igc_adapter *adapter)
 		adapter->perout[1].start = ts;
 	}
 
-	if (tsicr & IGC_TSICR_AUTT0)
+	if (tsicr & IGC_TSICR_AUTT(0))
 		igc_aux_event(adapter, 0);
 
-	if (tsicr & IGC_TSICR_AUTT1)
+	if (tsicr & IGC_TSICR_AUTT(1))
 		igc_aux_event(adapter, 1);
 
 	return tsicr & IGC_TSICR_TXTS;

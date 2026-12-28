@@ -205,6 +205,12 @@ struct igc_ring {
 	struct xsk_buff_pool *xsk_pool;
 } ____cacheline_internodealigned_in_smp;
 
+/* Assignment of an auxiliary timestamp unit */
+struct igc_aux {
+	u8 pin;
+	bool enabled;
+};
+
 /* Board specific private data structure */
 struct igc_adapter {
 	struct net_device *netdev;
@@ -319,8 +325,9 @@ struct igc_adapter {
 	struct igc_tx_timestamp_request tx_tstamp[IGC_MAX_TX_TSTAMP_REGS];
 	struct kernel_hwtstamp_config tstamp_config;
 	unsigned int ptp_flags;
-	/* System time value lock */
+	/* Protects the time registers and aux */
 	spinlock_t tmreg_lock;
+	struct igc_aux aux[IGC_N_EXTTS];
 	/* Free-running timer lock */
 	spinlock_t free_timer_lock;
 	struct cyclecounter cc;

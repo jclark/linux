@@ -474,8 +474,7 @@
 #define IGC_TSICR_TXTS		BIT(1) /* Transmit Timestamp. */
 #define IGC_TSICR_TT0		BIT(3) /* Target Time 0 Trigger. */
 #define IGC_TSICR_TT1		BIT(4) /* Target Time 1 Trigger. */
-#define IGC_TSICR_AUTT0		BIT(5) /* Auxiliary Timestamp 0 Taken. */
-#define IGC_TSICR_AUTT1		BIT(6) /* Auxiliary Timestamp 1 Taken. */
+#define IGC_TSICR_AUTT(_n)	BIT(5 + (_n)) /* Auxiliary Timestamp n Taken. */
 
 #define IGC_TSICR_INTERRUPTS	IGC_TSICR_TXTS
 
@@ -543,9 +542,8 @@
 #define IGC_TSAUXC_ST0		BIT(4)  /* Start Clock 0 Toggle on Target Time 0. */
 #define IGC_TSAUXC_EN_CLK1	BIT(5)  /* Enable Configurable Frequency Clock 1. */
 #define IGC_TSAUXC_ST1		BIT(7)  /* Start Clock 1 Toggle on Target Time 1. */
-#define IGC_TSAUXC_EN_TS0	BIT(8)  /* Enable hardware timestamp 0. */
+#define IGC_TSAUXC_EN_TS(_n)	BIT(8 + 2 * (_n)) /* Enable hardware timestamp n. */
 #define IGC_TSAUXC_AUTT0	BIT(9)  /* Auxiliary Timestamp Taken. */
-#define IGC_TSAUXC_EN_TS1	BIT(10) /* Enable hardware timestamp 0. */
 #define IGC_TSAUXC_AUTT1	BIT(11) /* Auxiliary Timestamp Taken. */
 #define IGC_TSAUXC_PLSG		BIT(17) /* Generate a pulse. */
 #define IGC_TSAUXC_DISABLE1	BIT(27) /* Disable SYSTIM0 Count Operation. */
