@@ -172,6 +172,9 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 int ptp_extts_enable_locked(struct ptp_clock *ptp,
 			    struct ptp_clock_request *req, bool on);
 
+/* caller must hold pincfg_mux */
+bool ptp_extts_pin_busy(struct ptp_clock *ptp, const struct ptp_pin_desc *pin);
+
 void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
 
 /*

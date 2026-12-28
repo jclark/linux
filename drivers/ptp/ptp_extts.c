@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * External timestamp requests on PTP clocks
+ * Sharing of external timestamp channels between a PHC and its virtual clocks
  */
 #include <linux/slab.h>
 
@@ -11,7 +11,7 @@
  */
 struct ptp_extts_channel {
 	struct hlist_head vclocks;	/* virtual clocks using the channel */
-	unsigned int flags;		/* flags of the last successful enable */
+	unsigned int flags;		/* flags that its users agreed on */
 	bool phc_enabled;		/* the PHC has requested timestamps */
 };
 
@@ -44,22 +44,34 @@ int ptp_extts_enable_locked(struct ptp_clock *ptp,
 			    struct ptp_clock_request *req, bool on)
 {
 	struct ptp_extts_channel *ch = ptp_extts_channel(ptp, req->extts.index);
+	unsigned int flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
 	struct ptp_clock_info *info = ptp->info;
-	int err;
+	int err = 0;
 
 	lockdep_assert_held(&ptp->pincfg_mux);
 
-	err = info->enable(info, req, on);
 	if (!ch)
-		return err;
+		return info->enable(info, req, on);
+
+	if (on && !hlist_empty(&ch->vclocks) && flags != ch->flags)
+		return -EBUSY;
+
+	/* Virtual clocks using the channel keep the hardware enabled.
+	 * Otherwise pass on every request, including a repeated one.
+	 */
+	if (hlist_empty(&ch->vclocks))
+		err = info->enable(info, req, on);
 
 	/* Forget the request even if the driver fails to disable it, so that
 	 * the next user of the channel programs the hardware again.
 	 */
 	if (!on) {
 		WRITE_ONCE(ch->phc_enabled, false);
+		/* Queue no more events after returning. */
+		if (!hlist_empty(&ch->vclocks))
+			synchronize_rcu();
 	} else if (!err) {
-		ch->flags = req->extts.flags & ~PTP_ENABLE_FEATURE;
+		ch->flags = flags;
 		WRITE_ONCE(ch->phc_enabled, true);
 	}
 
@@ -71,6 +83,17 @@ int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
 {
 	scoped_cond_guard(mutex_intr, return -ERESTARTSYS, &ptp->pincfg_mux)
 		return ptp_extts_enable_locked(ptp, req, on);
+}
+
+bool ptp_extts_pin_busy(struct ptp_clock *ptp, const struct ptp_pin_desc *pin)
+{
+	struct ptp_extts_channel *ch;
+
+	if (!pin || pin->func != PTP_PF_EXTTS)
+		return false;
+
+	ch = ptp_extts_channel(ptp, pin->chan);
+	return ch && !hlist_empty(&ch->vclocks);
 }
 
 /* Without virtual clocks, pass on every event that the driver reports */

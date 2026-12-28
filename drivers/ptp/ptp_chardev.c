@@ -106,6 +106,10 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 		return -EINVAL;
 	}
 
+	/* Virtual clocks rely on the current assignment of these pins. */
+	if (ptp_extts_pin_busy(ptp, pin1) || ptp_extts_pin_busy(ptp, pin2))
+		return -EBUSY;
+
 	if (info->verify(info, pin, func, chan)) {
 		pr_err("driver cannot use function %u and channel %u on pin %u\n",
 		       func, chan, pin);
