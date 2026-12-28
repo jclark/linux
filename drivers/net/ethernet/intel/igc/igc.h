@@ -207,6 +207,7 @@ struct igc_ring {
 
 /* Assignment of an auxiliary timestamp unit */
 struct igc_aux {
+	u8 channel;
 	u8 pin;
 	bool enabled;
 };
@@ -795,6 +796,7 @@ void igc_ptp_tx_hang(struct igc_adapter *adapter);
 void igc_ptp_clear_xsk_tx_tstamp_queue(struct igc_adapter *adapter,
 				       u16 queue_id);
 void igc_ptp_read(struct igc_adapter *adapter, struct timespec64 *ts);
+bool igc_service_tsync(struct igc_adapter *adapter);
 void igc_ptp_tx_tstamp_event(struct igc_adapter *adapter);
 
 int igc_led_setup(struct igc_adapter *adapter);

@@ -5567,13 +5567,18 @@ igc_features_check(struct sk_buff *skb, struct net_device *dev,
 static void igc_aux_event(struct igc_adapter *adapter, int unit)
 {
 	struct ptp_clock_event event = { .type = PTP_CLOCK_EXTTS };
+	struct igc_aux *aux = &adapter->aux[unit];
 	struct igc_hw *hw = &adapter->hw;
 	u32 sec, nsec;
 
 	nsec = rd32(IGC_AUXSTMPL(unit));
 	sec = rd32(IGC_AUXSTMPH(unit));
 
-	event.index = unit;
+	/* Drop a timestamp left over from before the unit was disabled. */
+	if (!aux->enabled)
+		return;
+
+	event.index = aux->channel;
 	event.timestamp = (u64)sec * NSEC_PER_SEC + nsec;
 	ptp_clock_event(adapter->ptp_clock, &event);
 }
@@ -5581,7 +5586,7 @@ static void igc_aux_event(struct igc_adapter *adapter, int unit)
 /* Service the causes in TSICR, which reading it clears. Return true if the
  * caller must call igc_ptp_tx_tstamp_event() after releasing tmreg_lock.
  */
-static bool igc_service_tsync(struct igc_adapter *adapter)
+bool igc_service_tsync(struct igc_adapter *adapter)
 {
 	struct igc_hw *hw = &adapter->hw;
 	struct timespec64 ts;

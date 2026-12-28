@@ -269,31 +269,97 @@ static void igc_configure_aux(struct igc_adapter *igc, int unit)
 	wrfl();
 }
 
-static int igc_extts(struct igc_adapter *igc, struct ptp_extts_request *req,
-		     bool on)
+/* Return the unit capturing a channel, or -1 if there is none */
+static int igc_find_aux(struct igc_adapter *igc, unsigned int channel)
 {
-	struct igc_aux *aux = &igc->aux[req->index];
-	unsigned long flags;
-	int pin = 0;
+	int i;
 
-	if (on) {
-		/* Reject requests failing to enable both edges. */
-		if ((req->flags & PTP_STRICT_FLAGS) &&
-		    (req->flags & PTP_EXTTS_EDGES) != PTP_EXTTS_EDGES)
-			return -EOPNOTSUPP;
-
-		pin = ptp_find_pin(igc->ptp_clock, PTP_PF_EXTTS, req->index);
-		if (pin < 0)
-			return -EBUSY;
+	for (i = 0; i < IGC_N_EXTTS; i++) {
+		if (igc->aux[i].enabled && igc->aux[i].channel == channel)
+			return i;
 	}
 
+	return -1;
+}
+
+/* Return a free unit, or -1 if there is none. Prefer the unit with the same
+ * number as the channel.
+ */
+static int igc_find_free_aux(struct igc_adapter *igc, unsigned int channel)
+{
+	int i;
+
+	if (!igc->aux[channel].enabled)
+		return channel;
+
+	for (i = 0; i < IGC_N_EXTTS; i++) {
+		if (!igc->aux[i].enabled)
+			return i;
+	}
+
+	return -1;
+}
+
+static int igc_extts_enable(struct igc_adapter *igc,
+			    struct ptp_extts_request *req)
+{
+	bool tx_tstamp = false;
+	unsigned long flags;
+	int unit, pin;
+	int err = 0;
+
+	/* Reject requests failing to enable both edges. */
+	if ((req->flags & PTP_STRICT_FLAGS) &&
+	    (req->flags & PTP_EXTTS_EDGES) != PTP_EXTTS_EDGES)
+		return -EOPNOTSUPP;
+
+	pin = ptp_find_pin(igc->ptp_clock, PTP_PF_EXTTS, req->index);
+	if (pin < 0)
+		return -EBUSY;
+
 	spin_lock_irqsave(&igc->tmreg_lock, flags);
-	aux->pin = pin;
-	aux->enabled = on;
-	igc_configure_aux(igc, req->index);
+
+	unit = igc_find_aux(igc, req->index);
+	if (unit < 0) {
+		unit = igc_find_free_aux(igc, req->index);
+		if (unit < 0) {
+			err = -EBUSY;
+			goto out;
+		}
+		/* Clear any interrupt cause left by the unit's last user, so
+		 * that its timestamp is not reported for the new channel.
+		 */
+		tx_tstamp = igc_service_tsync(igc);
+	}
+
+	igc->aux[unit] = (struct igc_aux) {
+		.channel = req->index,
+		.pin = pin,
+		.enabled = true,
+	};
+	igc_configure_aux(igc, unit);
+out:
 	spin_unlock_irqrestore(&igc->tmreg_lock, flags);
 
-	return 0;
+	if (tx_tstamp)
+		igc_ptp_tx_tstamp_event(igc);
+
+	return err;
+}
+
+static void igc_extts_disable(struct igc_adapter *igc,
+			      struct ptp_extts_request *req)
+{
+	unsigned long flags;
+	int unit;
+
+	spin_lock_irqsave(&igc->tmreg_lock, flags);
+	unit = igc_find_aux(igc, req->index);
+	if (unit >= 0) {
+		igc->aux[unit].enabled = false;
+		igc_configure_aux(igc, unit);
+	}
+	spin_unlock_irqrestore(&igc->tmreg_lock, flags);
 }
 
 static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
@@ -310,7 +376,10 @@ static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_EXTTS:
-		return igc_extts(igc, &rq->extts, on);
+		if (on)
+			return igc_extts_enable(igc, &rq->extts);
+		igc_extts_disable(igc, &rq->extts);
+		return 0;
 
 	case PTP_CLK_REQ_PEROUT:
 		if (on) {
