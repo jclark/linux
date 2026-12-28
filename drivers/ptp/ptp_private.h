@@ -41,6 +41,12 @@ struct timestamp_event_queue {
 	struct debugfs_u32_array dfs_bitmap;
 };
 
+/* A clock's use of an external timestamp channel */
+struct ptp_extts_user {
+	struct hlist_node node;		/* on the channel's list if enabled */
+	struct ptp_clock *clock;
+};
+
 struct ptp_clock {
 	struct posix_clock clock;
 	struct device dev;
@@ -67,19 +73,14 @@ struct ptp_clock {
 	struct mutex n_vclocks_mux; /* protect concurrent n_vclocks access */
 	bool is_virtual_clock;
 	bool has_cycles;
-	struct ptp_extts_channel *extts; /* one per channel, or NULL */
+	struct ptp_extts_user *extts; /* this clock's use of each channel */
+	struct ptp_extts_chan *extts_chans; /* PHC only */
 	struct dentry *debugfs_root;
 };
 
 #define info_to_vclock(d) container_of((d), struct ptp_vclock, info)
 #define cc_to_vclock(d) container_of((d), struct ptp_vclock, cc)
 #define dw_to_vclock(d) container_of((d), struct ptp_vclock, refresh_work)
-
-/* A virtual clock's use of an external timestamp channel */
-struct ptp_vclock_extts {
-	struct hlist_node node;	/* in the channel's list while enabled */
-	struct ptp_clock *clock;
-};
 
 struct ptp_vclock {
 	struct ptp_clock *pclock;
@@ -97,7 +98,6 @@ struct ptp_vclock {
 	/* Owned by the auxiliary worker. */
 	unsigned long retry_delay;
 	unsigned long refresh_deadline;
-	struct ptp_vclock_extts extts[];	/* one per channel */
 };
 
 /*
@@ -165,23 +165,15 @@ void ptp_queue_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
  */
 
 int ptp_extts_init(struct ptp_clock *ptp);
-
 int ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
-		     bool on);
-
-/* caller must hold pincfg_mux */
-int ptp_extts_enable_locked(struct ptp_clock *ptp,
-			    struct ptp_clock_request *req, bool on);
-
-/* Give up all the channels of a virtual clock that is going away */
+		     int on);
 void ptp_extts_release(struct ptp_clock *ptp);
+void ptp_extts_event(struct ptp_clock *phc, struct ptp_clock_event *event);
 
-/* caller must hold pincfg_mux */
-bool ptp_extts_pin_busy(struct ptp_clock *ptp, const struct ptp_pin_desc *pin);
-
-void ptp_extts_event(struct ptp_clock *ptp, struct ptp_clock_event *event);
-void ptp_extts_cycles_event(struct ptp_clock *ptp,
-			    struct ptp_clock_event *event);
+/* caller must hold the PHC's pincfg_mux */
+int __ptp_extts_enable(struct ptp_clock *ptp, struct ptp_clock_request *req,
+		       int on);
+bool ptp_extts_busy(struct ptp_clock *phc, struct ptp_pin_desc *pin);
 
 /*
  * see ptp_chardev.c

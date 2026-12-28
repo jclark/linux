@@ -32,7 +32,7 @@ static int ptp_disable_pinfunc(struct ptp_clock *ptp,
 	case PTP_PF_EXTTS:
 		rq.type = PTP_CLK_REQ_EXTTS;
 		rq.extts.index = chan;
-		err = ptp_extts_enable_locked(ptp, &rq, false);
+		err = __ptp_extts_enable(ptp, &rq, 0);
 		break;
 	case PTP_PF_PEROUT:
 		rq.type = PTP_CLK_REQ_PEROUT;
@@ -112,7 +112,7 @@ int ptp_set_pinfunc(struct ptp_clock *ptp, unsigned int pin,
 	}
 
 	/* Virtual clocks rely on the current assignment of these pins. */
-	if (ptp_extts_pin_busy(ptp, pin1) || ptp_extts_pin_busy(ptp, pin2))
+	if ((pin1 && ptp_extts_busy(ptp, pin1)) || ptp_extts_busy(ptp, pin2))
 		return -EBUSY;
 
 	if (info->verify(info, pin, func, chan)) {
@@ -251,7 +251,7 @@ static long ptp_extts_request(struct ptp_clock *ptp, unsigned int cmd, void __us
 		return -EOPNOTSUPP;
 
 	return ptp_extts_enable(ptp, &req,
-				req.extts.flags & PTP_ENABLE_FEATURE);
+				req.extts.flags & PTP_ENABLE_FEATURE ? 1 : 0);
 }
 
 static long ptp_perout_request(struct ptp_clock *ptp, unsigned int cmd, void __user *arg)

@@ -219,6 +219,7 @@ static void ptp_clock_release(struct device *dev)
 
 	ptp_cleanup_pin_groups(ptp);
 	kfree(ptp->extts);
+	kfree(ptp->extts_chans);
 	kfree(ptp->vclock_index);
 	mutex_destroy(&ptp->pincfg_mux);
 	mutex_destroy(&ptp->n_vclocks_mux);
@@ -417,10 +418,11 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 			err = -ENOMEM;
 			goto no_mem_for_vclocks;
 		}
-		err = ptp_extts_init(ptp);
-		if (err)
-			goto no_mem_for_extts;
 	}
+
+	err = ptp_extts_init(ptp);
+	if (err)
+		goto no_mem_for_extts;
 
 	err = ptp_populate_pin_groups(ptp);
 	if (err)
@@ -460,10 +462,8 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 	err = posix_clock_register(&ptp->clock, &ptp->dev);
 	if (err) {
 		/* Userspace may have had time to enable timestamps. */
-		if (ptp->is_virtual_clock) {
-			WRITE_ONCE(ptp->defunct, 1);
+		if (ptp->is_virtual_clock)
 			ptp_extts_release(ptp);
-		}
 
 		if (ptp->pps_source)
 			pps_unregister_source(ptp->pps_source);
@@ -489,8 +489,9 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 no_pps:
 	ptp_cleanup_pin_groups(ptp);
 no_pin_groups:
-	kfree(ptp->extts);
 no_mem_for_extts:
+	kfree(ptp->extts);
+	kfree(ptp->extts_chans);
 	kfree(ptp->vclock_index);
 no_mem_for_vclocks:
 	if (ptp->kworker)
@@ -586,11 +587,8 @@ void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event)
 		break;
 
 	case PTP_CLOCK_EXTTS:
-		ptp_extts_event(ptp, event);
-		break;
-
 	case PTP_CLOCK_EXTTS_CYCLES:
-		ptp_extts_cycles_event(ptp, event);
+		ptp_extts_event(ptp, event);
 		break;
 
 	case PTP_CLOCK_EXTOFF:
