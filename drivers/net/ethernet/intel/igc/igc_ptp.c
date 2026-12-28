@@ -243,6 +243,50 @@ static void igc_pin_extts(struct igc_adapter *igc, int chan, int pin)
 	wr32(IGC_CTRL_EXT, ctrl_ext);
 }
 
+static int igc_extts_enable(struct igc_adapter *igc,
+			    struct ptp_clock_request *rq, int on)
+{
+	u32 tsim, tsauxc, tsauxc_mask, tsim_mask;
+	struct igc_hw *hw = &igc->hw;
+	unsigned long flags;
+	int pin = -1;
+
+	/* Reject requests failing to enable both edges. */
+	if ((rq->extts.flags & PTP_STRICT_FLAGS) &&
+	    (rq->extts.flags & PTP_ENABLE_FEATURE) &&
+	    (rq->extts.flags & PTP_EXTTS_EDGES) != PTP_EXTTS_EDGES)
+		return -EOPNOTSUPP;
+
+	if (on) {
+		pin = ptp_find_pin(igc->ptp_clock, PTP_PF_EXTTS,
+				   rq->extts.index);
+		if (pin < 0)
+			return -EBUSY;
+	}
+	if (rq->extts.index == 1) {
+		tsauxc_mask = IGC_TSAUXC_EN_TS1;
+		tsim_mask = IGC_TSICR_AUTT1;
+	} else {
+		tsauxc_mask = IGC_TSAUXC_EN_TS0;
+		tsim_mask = IGC_TSICR_AUTT0;
+	}
+	spin_lock_irqsave(&igc->tmreg_lock, flags);
+	tsauxc = rd32(IGC_TSAUXC);
+	tsim = rd32(IGC_TSIM);
+	if (on) {
+		igc_pin_extts(igc, rq->extts.index, pin);
+		tsauxc |= tsauxc_mask;
+		tsim |= tsim_mask;
+	} else {
+		tsauxc &= ~tsauxc_mask;
+		tsim &= ~tsim_mask;
+	}
+	wr32(IGC_TSAUXC, tsauxc);
+	wr32(IGC_TSIM, tsim);
+	spin_unlock_irqrestore(&igc->tmreg_lock, flags);
+	return 0;
+}
+
 static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 				       struct ptp_clock_request *rq, int on)
 {
@@ -257,40 +301,7 @@ static int igc_ptp_feature_enable_i225(struct ptp_clock_info *ptp,
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_EXTTS:
-		/* Reject requests failing to enable both edges. */
-		if ((rq->extts.flags & PTP_STRICT_FLAGS) &&
-		    (rq->extts.flags & PTP_ENABLE_FEATURE) &&
-		    (rq->extts.flags & PTP_EXTTS_EDGES) != PTP_EXTTS_EDGES)
-			return -EOPNOTSUPP;
-
-		if (on) {
-			pin = ptp_find_pin(igc->ptp_clock, PTP_PF_EXTTS,
-					   rq->extts.index);
-			if (pin < 0)
-				return -EBUSY;
-		}
-		if (rq->extts.index == 1) {
-			tsauxc_mask = IGC_TSAUXC_EN_TS1;
-			tsim_mask = IGC_TSICR_AUTT1;
-		} else {
-			tsauxc_mask = IGC_TSAUXC_EN_TS0;
-			tsim_mask = IGC_TSICR_AUTT0;
-		}
-		spin_lock_irqsave(&igc->tmreg_lock, flags);
-		tsauxc = rd32(IGC_TSAUXC);
-		tsim = rd32(IGC_TSIM);
-		if (on) {
-			igc_pin_extts(igc, rq->extts.index, pin);
-			tsauxc |= tsauxc_mask;
-			tsim |= tsim_mask;
-		} else {
-			tsauxc &= ~tsauxc_mask;
-			tsim &= ~tsim_mask;
-		}
-		wr32(IGC_TSAUXC, tsauxc);
-		wr32(IGC_TSIM, tsim);
-		spin_unlock_irqrestore(&igc->tmreg_lock, flags);
-		return 0;
+		return igc_extts_enable(igc, rq, on);
 
 	case PTP_CLK_REQ_PEROUT:
 		if (on) {
