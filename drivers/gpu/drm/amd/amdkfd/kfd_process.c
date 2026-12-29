@@ -1201,7 +1201,7 @@ static void kfd_process_destroy_pdds(struct kfd_process *p)
 		kfd_process_profiler_release(p, pdd);
 
 		if (pdd->ptl_disable_req)
-			kfd_ptl_disable_release(pdd, p);
+			kfd_ptl_disable_release(pdd, true);
 
 		kfd_process_device_destroy_cwsr_dgpu(pdd);
 		kfd_process_device_destroy_ib_mem(pdd);
@@ -1401,6 +1401,7 @@ static void kfd_process_table_remove(struct kfd_process *p)
 
 void kfd_process_notifier_release_internal(struct kfd_process *p)
 {
+	struct mm_struct *mm = p->mm;
 	int i;
 
 	kfd_process_table_remove(p);
@@ -1461,6 +1462,9 @@ void kfd_process_notifier_release_internal(struct kfd_process *p)
 
 	/* Indicate to other users that MM is no longer valid */
 	p->mm = NULL;
+
+	if (p->context_id != KFD_CONTEXT_ID_PRIMARY && mm)
+		mmdrop(mm);
 
 	if (p->context_id == KFD_CONTEXT_ID_PRIMARY)
 		mmu_notifier_put(&p->mmu_notifier);
@@ -1766,6 +1770,10 @@ struct kfd_process *create_process(const struct task_struct *thread, bool primar
 		pr_err("Creating kfd process: failed to alloc an id\n");
 		goto err_alloc_id;
 	}
+
+	/* The primary's MMU notifier holds its mm; a secondary holds its own */
+	if (!primary)
+		mmgrab(process->mm);
 
 	kfd_unref_process(process);
 
